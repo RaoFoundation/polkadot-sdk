@@ -25,7 +25,7 @@ use std::{
 use codec::{Decode, DecodeAll, Encode};
 use finality_grandpa::{voter_set::VoterSet, Error as GrandpaError};
 use sp_blockchain::{Error as ClientError, HeaderBackend};
-use sp_consensus_grandpa::AuthorityId;
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor};
 
 use crate::{AuthorityList, Commit, Error};
@@ -39,35 +39,147 @@ use crate::{AuthorityList, Commit, Error};
 /// This is meant to be stored in the db and passed around the network to other
 /// nodes, and are used by syncing nodes to prove authority set handoffs.
 #[derive(Clone, Encode, Decode, PartialEq, Eq, Debug)]
-pub struct GrandpaJustification<Block: BlockT> {
+pub struct GrandpaJustification<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The GRANDPA justification for block finality.
-	pub justification: sp_consensus_grandpa::GrandpaJustification<Block::Header>,
+	pub justification:
+		sp_consensus_grandpa::GrandpaJustification<Block::Header, Id::GrandpaSignature, Id>,
 	_block: PhantomData<Block>,
 }
 
-impl<Block: BlockT> From<sp_consensus_grandpa::GrandpaJustification<Block::Header>>
-	for GrandpaJustification<Block>
+impl<Block: BlockT, Id: GrandpaAuthorityId>
+	From<sp_consensus_grandpa::GrandpaJustification<Block::Header, Id::GrandpaSignature, Id>>
+	for GrandpaJustification<Block, Id>
 {
-	fn from(justification: sp_consensus_grandpa::GrandpaJustification<Block::Header>) -> Self {
+	fn from(
+		justification: sp_consensus_grandpa::GrandpaJustification<
+			Block::Header,
+			Id::GrandpaSignature,
+			Id,
+		>,
+	) -> Self {
 		Self { justification, _block: Default::default() }
 	}
 }
 
-impl<Block: BlockT> Into<sp_consensus_grandpa::GrandpaJustification<Block::Header>>
-	for GrandpaJustification<Block>
+impl<Block: BlockT, Id: GrandpaAuthorityId>
+	Into<sp_consensus_grandpa::GrandpaJustification<Block::Header, Id::GrandpaSignature, Id>>
+	for GrandpaJustification<Block, Id>
 {
-	fn into(self) -> sp_consensus_grandpa::GrandpaJustification<Block::Header> {
+	fn into(
+		self,
+	) -> sp_consensus_grandpa::GrandpaJustification<Block::Header, Id::GrandpaSignature, Id> {
 		self.justification
 	}
 }
 
-impl<Block: BlockT> GrandpaJustification<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> GrandpaJustification<Block, Id> {
+	/// Convert a legacy untagged Ed25519 justification into `Self` when `Id` supports Ed25519.
+	pub(crate) fn from_legacy(
+		legacy: GrandpaJustification<Block, AuthorityId>,
+	) -> Option<Self> {
+		let precommits = legacy
+			.justification
+			.commit
+			.precommits
+			.into_iter()
+			.map(|signed| {
+				Some(finality_grandpa::SignedPrecommit {
+					precommit: signed.precommit,
+					signature: Id::from_legacy_ed25519_sig(signed.signature)?,
+					id: Id::from_legacy_ed25519(signed.id)?,
+				})
+			})
+			.collect::<Option<Vec<_>>>()?;
+
+		Some(
+			sp_consensus_grandpa::GrandpaJustification {
+				round: legacy.justification.round,
+				commit: finality_grandpa::Commit {
+					target_hash: legacy.justification.commit.target_hash,
+					target_number: legacy.justification.commit.target_number,
+					precommits,
+				},
+				votes_ancestries: legacy.justification.votes_ancestries,
+			}
+			.into(),
+		)
+	}
+
+	/// Encode into wire format, preserving exact legacy Ed25519 wire bytes whenever all precommit
+	/// signers and signatures are legacy Ed25519.
+	pub fn encode_wire(&self) -> Vec<u8> {
+		if !Id::IS_LEGACY_ED25519 && !self.justification.commit.precommits.is_empty() {
+			let maybe_legacy = self
+				.justification
+				.commit
+				.precommits
+				.iter()
+				.map(|signed| {
+					Some(finality_grandpa::SignedPrecommit {
+						precommit: signed.precommit.clone(),
+						signature: Id::as_legacy_ed25519_sig(&signed.signature)?,
+						id: signed.id.as_legacy_ed25519()?,
+					})
+				})
+				.collect::<Option<Vec<_>>>();
+			if let Some(precommits) = maybe_legacy {
+				let legacy: GrandpaJustification<Block, AuthorityId> =
+					sp_consensus_grandpa::GrandpaJustification {
+						round: self.justification.round,
+						commit: finality_grandpa::Commit {
+							target_hash: self.justification.commit.target_hash,
+							target_number: self.justification.commit.target_number,
+							precommits,
+						},
+						votes_ancestries: self.justification.votes_ancestries.clone(),
+					}
+					.into();
+				return legacy.encode()
+			}
+		}
+		self.encode()
+	}
+
+	/// Decode a justification, falling back to legacy untagged Ed25519 encoding for pre-cutover
+	/// historical blocks when `Id` supports legacy Ed25519 conversion.
+	pub fn decode_maybe_legacy(encoded: &[u8]) -> Result<Self, codec::Error> {
+		match Self::decode_all(&mut &*encoded) {
+			Ok(j) => Ok(j),
+			Err(err) if !Id::IS_LEGACY_ED25519 => {
+				let legacy = GrandpaJustification::<Block, AuthorityId>::decode_all(&mut &*encoded)
+					.map_err(|_| err)?;
+				Self::from_legacy(legacy).ok_or_else(|| {
+					codec::Error::from("legacy Ed25519 justification unsupported by GRANDPA scheme")
+				})
+			},
+			Err(err) => Err(err),
+		}
+	}
+
+	/// Decode using the active voter set as a hint so pre-cutover Ed25519 sets try legacy
+	/// decoding first (eliminating any ambiguity) while still accepting parameterized wire format.
+	pub fn decode_for_voters(
+		encoded: &[u8],
+		voters: &VoterSet<Id>,
+	) -> Result<Self, ClientError> {
+		if !Id::IS_LEGACY_ED25519 && voters.iter().all(|(id, _)| id.as_legacy_ed25519().is_some()) {
+			if let Ok(legacy) =
+				GrandpaJustification::<Block, AuthorityId>::decode_all(&mut &*encoded)
+			{
+				if let Some(converted) = Self::from_legacy(legacy) {
+					return Ok(converted)
+				}
+			}
+		}
+		Self::decode_maybe_legacy(encoded).map_err(|_| ClientError::JustificationDecode)
+	}
+
 	/// Create a GRANDPA justification from the given commit. This method
 	/// assumes the commit is valid and well-formed.
 	pub fn from_commit<C>(
 		client: &Arc<C>,
 		round: u64,
-		commit: Commit<Block::Header>,
+		commit: Commit<Block::Header, Id::GrandpaSignature, Id>,
 	) -> Result<Self, Error>
 	where
 		C: HeaderBackend<Block>,
@@ -131,13 +243,12 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		encoded: &[u8],
 		finalized_target: (Block::Hash, NumberFor<Block>),
 		set_id: u64,
-		voters: &VoterSet<AuthorityId>,
+		voters: &VoterSet<Id>,
 	) -> Result<Self, ClientError>
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	{
-		let justification = GrandpaJustification::<Block>::decode_all(&mut &*encoded)
-			.map_err(|_| ClientError::JustificationDecode)?;
+		let justification = Self::decode_for_voters(encoded, voters)?;
 
 		if (
 			justification.justification.commit.target_hash,
@@ -152,7 +263,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 	}
 
 	/// Validate the commit and the votes' ancestry proofs.
-	pub fn verify(&self, set_id: u64, authorities: &AuthorityList) -> Result<(), ClientError>
+	pub fn verify(&self, set_id: u64, authorities: &AuthorityList<Id>) -> Result<(), ClientError>
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	{
@@ -166,7 +277,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 	pub(crate) fn verify_with_voter_set(
 		&self,
 		set_id: u64,
-		voters: &VoterSet<AuthorityId>,
+		voters: &VoterSet<Id>,
 	) -> Result<(), ClientError>
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
@@ -205,7 +316,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		let mut buf = Vec::new();
 		let mut visited_hashes = HashSet::new();
 		for signed in self.justification.commit.precommits.iter() {
-			if !sp_consensus_grandpa::check_message_signature_with_buffer(
+			if !sp_consensus_grandpa::check_message_signature_with_buffer_generic(
 				&finality_grandpa::Message::Precommit(signed.precommit.clone()),
 				&signed.id,
 				&signed.signature,

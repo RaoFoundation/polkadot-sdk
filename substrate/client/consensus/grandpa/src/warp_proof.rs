@@ -20,14 +20,18 @@
 use codec::{Decode, DecodeAll, Encode};
 
 use crate::{
-	best_justification, find_scheduled_change, AuthoritySetChanges, AuthoritySetHardFork,
-	BlockNumberOps, GrandpaJustification, SharedAuthoritySet,
+	aux_schema::best_justification_generic, import::find_scheduled_change_generic,
+	AuthoritySetChanges, AuthoritySetHardFork, BlockNumberOps, GrandpaJustification,
+	SharedAuthoritySet,
 };
 use sc_client_api::Backend as ClientBackend;
-use sc_network_sync::strategy::warp::{EncodedProof, VerificationResult, WarpSyncProvider};
+use sc_network_sync::strategy::warp::{
+	EncodedProof, EncodedVerificationResult, VerificationResult, WarpSyncProvider,
+};
 use sp_blockchain::{Backend as BlockchainBackend, HeaderBackend};
 use sp_consensus_grandpa::{
-	AuthorityList, SetId, CLIENT_LOG_TARGET as LOG_TARGET, GRANDPA_ENGINE_ID,
+	AuthorityId, AuthorityList, GrandpaAuthorityId, SetId, CLIENT_LOG_TARGET as LOG_TARGET,
+	GRANDPA_ENGINE_ID,
 };
 use sp_runtime::{
 	generic::BlockId,
@@ -61,28 +65,110 @@ pub(super) const MAX_WARP_SYNC_PROOF_SIZE: usize = 8 * 1024 * 1024;
 
 /// A proof of an authority set change.
 #[derive(Decode, Encode, Debug)]
-pub struct WarpSyncFragment<Block: BlockT> {
+pub struct WarpSyncFragment<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The last block that the given authority set finalized. This block should contain a digest
 	/// signaling an authority set change from which we can fetch the next authority set, unless it
 	/// is an explicitly configured off-chain authority-set checkpoint.
 	pub header: Block::Header,
 	/// A justification for the header above which proves its finality. In order to validate it the
 	/// verifier must be aware of the authorities and set id for which the justification refers to.
-	pub justification: GrandpaJustification<Block>,
+	pub justification: GrandpaJustification<Block, Id>,
 }
 
 /// An accumulated proof of multiple authority set changes.
 #[derive(Decode, Encode)]
-pub struct WarpSyncProof<Block: BlockT> {
-	proofs: Vec<WarpSyncFragment<Block>>,
+pub struct WarpSyncProof<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
+	proofs: Vec<WarpSyncFragment<Block, Id>>,
 	is_finished: bool,
 }
 
-impl<Block: BlockT> WarpSyncProof<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
+	/// Encode in legacy Ed25519 wire format when every contained justification is legacy Ed25519.
+	pub fn encode_wire(&self) -> Vec<u8> {
+		if !Id::IS_LEGACY_ED25519 {
+			let maybe_legacy: Option<Vec<WarpSyncFragment<Block, AuthorityId>>> = self
+				.proofs
+				.iter()
+				.map(|frag| {
+					let precommits = frag
+						.justification
+						.justification
+						.commit
+						.precommits
+						.iter()
+						.map(|signed| {
+							Some(finality_grandpa::SignedPrecommit {
+								precommit: signed.precommit.clone(),
+								signature: Id::as_legacy_ed25519_sig(&signed.signature)?,
+								id: signed.id.as_legacy_ed25519()?,
+							})
+						})
+						.collect::<Option<Vec<_>>>()?;
+					let justification: GrandpaJustification<Block, AuthorityId> =
+						sp_consensus_grandpa::GrandpaJustification {
+							round: frag.justification.justification.round,
+							commit: finality_grandpa::Commit {
+								target_hash: frag.justification.justification.commit.target_hash,
+								target_number: frag
+									.justification
+									.justification
+									.commit
+									.target_number,
+								precommits,
+							},
+							votes_ancestries: frag
+								.justification
+								.justification
+								.votes_ancestries
+								.clone(),
+						}
+						.into();
+					Some(WarpSyncFragment { header: frag.header.clone(), justification })
+				})
+				.collect();
+			if let Some(proofs) = maybe_legacy {
+				return WarpSyncProof::<Block, AuthorityId> {
+					proofs,
+					is_finished: self.is_finished,
+				}
+				.encode()
+			}
+		}
+		self.encode()
+	}
+
+	/// Decode a warp sync proof, falling back to legacy Ed25519 format when appropriate.
+	pub fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		let primary_err = match Self::decode_all(&mut &bytes[..]) {
+			Ok(proof) => return Ok(proof),
+			Err(err) => err,
+		};
+		if !Id::IS_LEGACY_ED25519 {
+			if let Ok(legacy) = WarpSyncProof::<Block, AuthorityId>::decode_all(&mut &bytes[..]) {
+				let proofs: Option<Vec<WarpSyncFragment<Block, Id>>> = legacy
+					.proofs
+					.into_iter()
+					.map(|frag| {
+						Some(WarpSyncFragment {
+							header: frag.header,
+							justification: GrandpaJustification::<Block, Id>::from_legacy(
+								frag.justification,
+							)?,
+						})
+					})
+					.collect();
+				if let Some(proofs) = proofs {
+					return Ok(Self { proofs, is_finished: legacy.is_finished })
+				}
+			}
+		}
+		Err(primary_err)
+	}
+
 	fn push_fragment<Blockchain>(
 		blockchain: &Blockchain,
 		header: Block::Header,
-		proofs: &mut Vec<WarpSyncFragment<Block>>,
+		proofs: &mut Vec<WarpSyncFragment<Block, Id>>,
 		proofs_encoded_len: &mut usize,
 	) -> Result<bool, Error>
 	where
@@ -92,7 +178,7 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			.justifications(header.hash())?
 			.and_then(|just| just.into_justification(GRANDPA_ENGINE_ID))
 			.ok_or(Error::MissingData)?;
-		let justification = GrandpaJustification::<Block>::decode_all(&mut &justification[..])?;
+		let justification = GrandpaJustification::<Block, Id>::decode_maybe_legacy(&justification)?;
 		let proof = WarpSyncFragment { header, justification };
 		let proof_size = proof.encoded_size();
 
@@ -114,8 +200,8 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 		backend: &Backend,
 		begin: Block::Hash,
 		set_changes: &AuthoritySetChanges<NumberFor<Block>>,
-		hard_forks: &HardForks<Block>,
-	) -> Result<WarpSyncProof<Block>, Error>
+		hard_forks: &HardForks<Block, Id>,
+	) -> Result<WarpSyncProof<Block, Id>, Error>
 	where
 		Backend: ClientBackend<Block>,
 	{
@@ -165,7 +251,7 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			latest_checkpoint
 		{
 			let header = blockchain.header(*hash)?.ok_or(Error::MissingData)?;
-			let expected_set_id = if find_scheduled_change::<Block>(&header).is_some() {
+			let expected_set_id = if find_scheduled_change_generic::<Block, Id>(&header).is_some() {
 				set_id.checked_add(1).ok_or(Error::MissingData)?
 			} else {
 				set_id
@@ -210,7 +296,7 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			// Recorded changes must contain the runtime signal that hands authority to the next
 			// set. Configured hard-fork checkpoints are emitted separately above and need no such
 			// signal.
-			if find_scheduled_change::<Block>(&header).is_none() {
+			if find_scheduled_change_generic::<Block, Id>(&header).is_none() {
 				// if it doesn't contain a signal for standard change then the set must have changed
 				// through a forced changed, in which case we stop collecting proofs as the chain of
 				// trust in authority handoffs was broken.
@@ -226,18 +312,19 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 		let is_finished = if proof_limit_reached {
 			false
 		} else {
-			let latest_justification = best_justification(backend)?.filter(|justification| {
-				// the existing best justification must be for a block higher than the
-				// last authority set change. if we didn't prove any authority set
-				// change then we fallback to make sure it's higher or equal to the
-				// initial warp sync block.
-				let limit = proofs
-					.last()
-					.map(|proof| proof.justification.target().0 + One::one())
-					.unwrap_or(begin_number);
+			let latest_justification = best_justification_generic::<Backend, Block, Id>(backend)?
+				.filter(|justification| {
+					// the existing best justification must be for a block higher than the
+					// last authority set change. if we didn't prove any authority set
+					// change then we fallback to make sure it's higher or equal to the
+					// initial warp sync block.
+					let limit = proofs
+						.last()
+						.map(|proof| proof.justification.target().0 + One::one())
+						.unwrap_or(begin_number);
 
-				justification.target().0 >= limit
-			});
+					justification.target().0 >= limit
+				});
 
 			if let Some(latest_justification) = latest_justification {
 				let header = blockchain.header(latest_justification.target().1)?
@@ -270,9 +357,9 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 	fn verify(
 		&self,
 		set_id: SetId,
-		authorities: AuthorityList,
-		hard_forks: &HardForks<Block>,
-	) -> Result<(SetId, AuthorityList), Error>
+		authorities: AuthorityList<Id>,
+		hard_forks: &HardForks<Block, Id>,
+	) -> Result<(SetId, AuthorityList<Id>), Error>
 	where
 		NumberFor<Block>: BlockNumberOps,
 	{
@@ -307,7 +394,9 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 					))
 				}
 
-				if let Some(scheduled_change) = find_scheduled_change::<Block>(&proof.header) {
+				if let Some(scheduled_change) =
+					find_scheduled_change_generic::<Block, Id>(&proof.header)
+				{
 					current_authorities = scheduled_change.next_authorities;
 					current_set_id += 1;
 				} else if !is_checkpoint &&
@@ -326,21 +415,24 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 }
 
 /// Implements network API for warp sync.
-pub struct NetworkProvider<Block: BlockT, Backend: ClientBackend<Block>>
-where
+pub struct NetworkProvider<
+	Block: BlockT,
+	Backend: ClientBackend<Block>,
+	Id: GrandpaAuthorityId = AuthorityId,
+> where
 	NumberFor<Block>: BlockNumberOps,
 {
 	backend: Arc<Backend>,
-	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-	hard_forks: HardForks<Block>,
+	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+	hard_forks: HardForks<Block, Id>,
 }
 
 /// Contains the data needed to verify a warp sync proof for hard forks
-pub enum HardForks<Block: BlockT> {
+pub enum HardForks<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// Sets new authorities and set ID by block hash and number
 	AuthoritySetHardForks {
 		/// Maps block to authority list and set ID
-		hard_forks: HashMap<(Block::Hash, NumberFor<Block>), (SetId, AuthorityList)>,
+		hard_forks: HashMap<(Block::Hash, NumberFor<Block>), (SetId, AuthorityList<Id>)>,
 	},
 	/// Provides new initial set ID for granpda block import
 	ReinitializeSetId {
@@ -349,9 +441,9 @@ pub enum HardForks<Block: BlockT> {
 	},
 }
 
-impl<Block: BlockT> HardForks<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> HardForks<Block, Id> {
 	/// Create a new instance for a given hard fork authorities
-	pub fn new_hard_forked_authorities(hard_forks: Vec<AuthoritySetHardFork<Block>>) -> Self {
+	pub fn new_hard_forked_authorities(hard_forks: Vec<AuthoritySetHardFork<Block, Id>>) -> Self {
 		HardForks::AuthoritySetHardForks {
 			hard_forks: hard_forks
 				.into_iter()
@@ -368,7 +460,7 @@ impl<Block: BlockT> HardForks<Block> {
 	fn get_hard_forked_authorities(
 		&self,
 		block: &(Block::Hash, NumberFor<Block>),
-	) -> Option<(SetId, AuthorityList)> {
+	) -> Option<(SetId, AuthorityList<Id>)> {
 		if let HardForks::AuthoritySetHardForks { hard_forks } = self {
 			hard_forks.get(block).cloned()
 		} else {
@@ -386,7 +478,7 @@ impl<Block: BlockT> HardForks<Block> {
 
 	fn authority_set_checkpoints(
 		&self,
-	) -> Option<&HashMap<(Block::Hash, NumberFor<Block>), (SetId, AuthorityList)>> {
+	) -> Option<&HashMap<(Block::Hash, NumberFor<Block>), (SetId, AuthorityList<Id>)>> {
 		match self {
 			Self::AuthoritySetHardForks { hard_forks } => Some(hard_forks),
 			Self::ReinitializeSetId { .. } => None,
@@ -394,22 +486,23 @@ impl<Block: BlockT> HardForks<Block> {
 	}
 }
 
-impl<Block: BlockT, Backend: ClientBackend<Block>> NetworkProvider<Block, Backend>
+impl<Block: BlockT, Backend: ClientBackend<Block>, Id: GrandpaAuthorityId>
+	NetworkProvider<Block, Backend, Id>
 where
 	NumberFor<Block>: BlockNumberOps,
 {
 	/// Create a new instance for a given backend and authority set.
 	pub fn new(
 		backend: Arc<Backend>,
-		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-		hard_forks: HardForks<Block>,
+		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+		hard_forks: HardForks<Block, Id>,
 	) -> Self {
 		NetworkProvider { backend, authority_set, hard_forks }
 	}
 }
 
-impl<Block: BlockT, Backend: ClientBackend<Block>> WarpSyncProvider<Block>
-	for NetworkProvider<Block, Backend>
+impl<Block: BlockT, Backend: ClientBackend<Block>, Id: GrandpaAuthorityId> WarpSyncProvider<Block>
+	for NetworkProvider<Block, Backend, Id>
 where
 	NumberFor<Block>: BlockNumberOps,
 {
@@ -417,14 +510,14 @@ where
 		&self,
 		start: Block::Hash,
 	) -> Result<EncodedProof, Box<dyn std::error::Error + Send + Sync>> {
-		let proof = WarpSyncProof::<Block>::generate(
+		let proof = WarpSyncProof::<Block, Id>::generate(
 			&*self.backend,
 			start,
 			&self.authority_set.authority_set_changes(),
 			&self.hard_forks,
 		)
 		.map_err(Box::new)?;
-		Ok(EncodedProof(proof.encode()))
+		Ok(EncodedProof(proof.encode_wire()))
 	}
 
 	fn verify(
@@ -433,8 +526,76 @@ where
 		set_id: SetId,
 		authorities: AuthorityList,
 	) -> Result<VerificationResult<Block>, Box<dyn std::error::Error + Send + Sync>> {
+		let authorities = authorities
+			.into_iter()
+			.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+			.collect::<Option<AuthorityList<Id>>>()
+			.ok_or_else(|| "Legacy Ed25519 authority conversion unsupported".to_string())?;
 		let EncodedProof(proof) = proof;
-		let proof = WarpSyncProof::<Block>::decode_all(&mut proof.as_slice())
+		let proof = WarpSyncProof::<Block, Id>::decode_maybe_legacy(proof.as_slice())
+			.map_err(|e| format!("Proof decoding error: {:?}", e))?;
+		let last_header = proof
+			.proofs
+			.last()
+			.map(|p| p.header.clone())
+			.ok_or_else(|| "Empty proof".to_string())?;
+		let (next_set_id, next_authorities) =
+			proof.verify(set_id, authorities, &self.hard_forks).map_err(Box::new)?;
+		if proof.is_finished && self.hard_forks.authority_set_checkpoints().is_some() {
+			self.authority_set.set_warp_sync_authority_set(
+				last_header.hash(),
+				next_set_id,
+				next_authorities.clone(),
+			);
+		}
+		let legacy_next = next_authorities
+			.into_iter()
+			.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, w)))
+			.collect::<Option<AuthorityList>>()
+			.ok_or_else(|| {
+				"Next authority set contains non-Ed25519 keys; use verify_encoded".to_string()
+			})?;
+		if proof.is_finished {
+			Ok(VerificationResult::<Block>::Complete(next_set_id, legacy_next, last_header))
+		} else {
+			Ok(VerificationResult::<Block>::Partial(
+				next_set_id,
+				legacy_next,
+				last_header.hash(),
+			))
+		}
+	}
+
+	fn current_authorities(&self) -> AuthorityList {
+		self.authority_set
+			.inner()
+			.current_authorities
+			.iter()
+			.filter_map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
+			.collect()
+	}
+
+	fn verify_encoded(
+		&self,
+		proof: &EncodedProof,
+		set_id: SetId,
+		authorities: Vec<u8>,
+	) -> Result<EncodedVerificationResult<Block>, Box<dyn std::error::Error + Send + Sync>> {
+		let authorities = match AuthorityList::<Id>::decode_all(&mut &authorities[..]) {
+			Ok(list) => list,
+			Err(err) if !Id::IS_LEGACY_ED25519 => {
+				let legacy = AuthorityList::<AuthorityId>::decode_all(&mut &authorities[..])
+					.map_err(|_| format!("Authority list decoding error: {:?}", err))?;
+				legacy
+					.into_iter()
+					.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+					.collect::<Option<AuthorityList<Id>>>()
+					.ok_or_else(|| format!("Authority list decoding error: {:?}", err))?
+			},
+			Err(err) => return Err(format!("Authority list decoding error: {:?}", err).into()),
+		};
+		let EncodedProof(proof) = proof;
+		let proof = WarpSyncProof::<Block, Id>::decode_maybe_legacy(proof.as_slice())
 			.map_err(|e| format!("Proof decoding error: {:?}", e))?;
 		let last_header = proof
 			.proofs
@@ -451,18 +612,22 @@ where
 			);
 		}
 		if proof.is_finished {
-			Ok(VerificationResult::<Block>::Complete(next_set_id, next_authorities, last_header))
-		} else {
-			Ok(VerificationResult::<Block>::Partial(
+			Ok(EncodedVerificationResult::<Block>::Complete(
 				next_set_id,
-				next_authorities,
+				next_authorities.encode(),
+				last_header,
+			))
+		} else {
+			Ok(EncodedVerificationResult::<Block>::Partial(
+				next_set_id,
+				next_authorities.encode(),
 				last_header.hash(),
 			))
 		}
 	}
 
-	fn current_authorities(&self) -> AuthorityList {
-		self.authority_set.inner().current_authorities.clone()
+	fn current_authorities_encoded(&self) -> Vec<u8> {
+		self.authority_set.inner().current_authorities.encode()
 	}
 }
 
@@ -580,10 +745,10 @@ mod tests {
 
 				new_authorities = Some(next_authorities.clone());
 
-				let next_authorities = next_authorities
+				let next_authorities: AuthorityList = next_authorities
 					.iter()
 					.map(|keyring| (keyring.public().into(), 1))
-					.collect::<Vec<_>>();
+					.collect();
 
 				let digest = sp_runtime::generic::DigestItem::Consensus(
 					sp_consensus_grandpa::GRANDPA_ENGINE_ID,
@@ -627,7 +792,8 @@ mod tests {
 
 				let commit = finality_grandpa::Commit { target_hash, target_number, precommits };
 
-				let justification = GrandpaJustification::from_commit(&client, 42, commit).unwrap();
+				let justification =
+					GrandpaJustification::<Block>::from_commit(&client, 42, commit).unwrap();
 
 				if n == 50 {
 					scheduled_checkpoint = Some(TestCheckpoint {
@@ -698,7 +864,7 @@ mod tests {
 
 		// Reinitializing the starting set ID is Subtensor mainnet's existing mode. Supplying that
 		// mode must not alter which proof fragments the server generates.
-		let reinitialized_set_id = HardForks::new_initial_set_id(3);
+		let reinitialized_set_id = HardForks::<Block>::new_initial_set_id(3);
 		let reinitialized_proof = WarpSyncProof::generate(
 			&*chain.backend,
 			chain.genesis_hash,

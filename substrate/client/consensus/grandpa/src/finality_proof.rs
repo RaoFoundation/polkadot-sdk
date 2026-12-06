@@ -42,7 +42,7 @@ use std::sync::Arc;
 use codec::{Decode, Encode};
 use sc_client_api::backend::Backend;
 use sp_blockchain::{Backend as BlockchainBackend, HeaderBackend};
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId, GRANDPA_ENGINE_ID};
 use sp_runtime::{
 	generic::BlockId,
 	traits::{Block as BlockT, Header as HeaderT, NumberFor, One},
@@ -50,7 +50,7 @@ use sp_runtime::{
 
 use crate::{
 	authorities::{AuthoritySetChangeId, AuthoritySetChanges},
-	best_justification,
+	aux_schema::best_justification_generic,
 	justification::GrandpaJustification,
 	SharedAuthoritySet, LOG_TARGET,
 };
@@ -59,15 +59,16 @@ const MAX_UNKNOWN_HEADERS: usize = 100_000;
 
 /// Finality proof provider for serving network requests.
 #[derive(Clone)]
-pub struct FinalityProofProvider<BE, Block: BlockT> {
+pub struct FinalityProofProvider<BE, Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	backend: Arc<BE>,
-	shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>>>,
+	shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>>,
 }
 
-impl<B, Block> FinalityProofProvider<B, Block>
+impl<B, Block, Id> FinalityProofProvider<B, Block, Id>
 where
 	Block: BlockT,
 	B: Backend<Block>,
+	Id: GrandpaAuthorityId,
 {
 	/// Create new finality proof provider using:
 	///
@@ -76,7 +77,7 @@ where
 	/// - shared_authority_set for accessing authority set data
 	pub fn new(
 		backend: Arc<B>,
-		shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>>>,
+		shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>>,
 	) -> Self {
 		FinalityProofProvider { backend, shared_authority_set }
 	}
@@ -88,16 +89,17 @@ where
 	/// - shared_authority_set for accessing authority set data
 	pub fn new_for_service(
 		backend: Arc<B>,
-		shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>>>,
+		shared_authority_set: Option<SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>>,
 	) -> Arc<Self> {
 		Arc::new(Self::new(backend, shared_authority_set))
 	}
 }
 
-impl<B, Block> FinalityProofProvider<B, Block>
+impl<B, Block, Id> FinalityProofProvider<B, Block, Id>
 where
 	Block: BlockT,
 	B: Backend<Block>,
+	Id: GrandpaAuthorityId,
 {
 	/// Prove finality for the given block number by returning a Justification for the last block of
 	/// the authority set in bytes.
@@ -128,7 +130,12 @@ where
 			return Ok(None)
 		};
 
-		prove_finality(&*self.backend, authority_set_changes, block, collect_unknown_headers)
+		prove_finality_generic::<Block, B, Id>(
+			&*self.backend,
+			authority_set_changes,
+			block,
+			collect_unknown_headers,
+		)
 	}
 }
 
@@ -166,6 +173,7 @@ pub enum FinalityProofError {
 ///
 /// If `collect_unknown_headers` is true, the finality proof will include all headers from the
 /// requested block until the block the justification refers to.
+#[cfg(test)]
 fn prove_finality<Block, B>(
 	backend: &B,
 	authority_set_changes: AuthoritySetChanges<NumberFor<Block>>,
@@ -175,6 +183,25 @@ fn prove_finality<Block, B>(
 where
 	Block: BlockT,
 	B: Backend<Block>,
+{
+	prove_finality_generic::<Block, B, AuthorityId>(
+		backend,
+		authority_set_changes,
+		block,
+		collect_unknown_headers,
+	)
+}
+
+fn prove_finality_generic<Block, B, Id>(
+	backend: &B,
+	authority_set_changes: AuthoritySetChanges<NumberFor<Block>>,
+	block: NumberFor<Block>,
+	collect_unknown_headers: bool,
+) -> Result<Option<FinalityProof<Block::Header>>, FinalityProofError>
+where
+	Block: BlockT,
+	B: Backend<Block>,
+	Id: GrandpaAuthorityId,
 {
 	// Early-return if we are sure that there are no blocks finalized that cover the requested
 	// block.
@@ -190,8 +217,8 @@ where
 
 	let (justification, just_block) = match authority_set_changes.get_set_id(block) {
 		AuthoritySetChangeId::Latest => {
-			if let Some(justification) = best_justification(backend)?
-				.map(|j: GrandpaJustification<Block>| (j.encode(), j.target().0))
+			if let Some(justification) = best_justification_generic::<B, Block, Id>(backend)?
+				.map(|j: GrandpaJustification<Block, Id>| (j.encode_wire(), j.target().0))
 			{
 				justification
 			} else {
@@ -475,7 +502,7 @@ mod tests {
 		let set_id = 1;
 		let round = 8;
 		let commit = create_commit(blocks[7].clone(), round, set_id, &[alice]);
-		let grandpa_just = GrandpaJustification::from_commit(&client, round, commit).unwrap();
+		let grandpa_just = GrandpaJustification::<Block>::from_commit(&client, round, commit).unwrap();
 
 		let finality_proof = FinalityProof {
 			block: header(2).hash(),
@@ -514,7 +541,7 @@ mod tests {
 
 		let round = 8;
 		let commit = create_commit(block8.clone(), round, 1, &[Ed25519Keyring::Alice]);
-		let grandpa_just8 = GrandpaJustification::from_commit(&client, round, commit).unwrap();
+		let grandpa_just8 = GrandpaJustification::<Block>::from_commit(&client, round, commit).unwrap();
 
 		client
 			.finalize_block(block8.hash(), Some((ID, grandpa_just8.encode().clone())))
@@ -575,7 +602,7 @@ mod tests {
 
 		let round = 8;
 		let commit = create_commit(block8.clone(), round, 1, &[Ed25519Keyring::Alice]);
-		let grandpa_just8 = GrandpaJustification::from_commit(&client, round, commit).unwrap();
+		let grandpa_just8 = GrandpaJustification::<Block>::from_commit(&client, round, commit).unwrap();
 		store_best_justification(&client, &grandpa_just8);
 
 		// No recent authority set change, so we are in the latest set, and will pickup the best

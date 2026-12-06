@@ -40,7 +40,7 @@ use std::{
 	time::Duration,
 };
 
-use codec::{Decode, DecodeAll, Encode};
+use codec::{Decode, Encode};
 use finality_grandpa::{
 	voter,
 	voter_set::VoterSet,
@@ -61,7 +61,7 @@ use gossip::{
 };
 use sc_network_sync::SyncEventStream;
 use sc_utils::mpsc::TracingUnboundedReceiver;
-use sp_consensus_grandpa::{AuthorityId, AuthoritySignature, RoundNumber, SetId as SetIdNumber};
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId, RoundNumber, SetId as SetIdNumber};
 
 pub mod gossip;
 mod periodic;
@@ -136,11 +136,11 @@ mod benefit {
 
 /// A type that ties together our local authority id and a keystore where it is
 /// available for signing.
-pub struct LocalIdKeystore((AuthorityId, KeystorePtr));
+pub struct LocalIdKeystore<Id = AuthorityId>((Id, KeystorePtr));
 
-impl LocalIdKeystore {
+impl<Id> LocalIdKeystore<Id> {
 	/// Returns a reference to our local authority id.
-	fn local_id(&self) -> &AuthorityId {
+	fn local_id(&self) -> &Id {
 		&(self.0).0
 	}
 
@@ -150,8 +150,8 @@ impl LocalIdKeystore {
 	}
 }
 
-impl From<(AuthorityId, KeystorePtr)> for LocalIdKeystore {
-	fn from(inner: (AuthorityId, KeystorePtr)) -> LocalIdKeystore {
+impl<Id> From<(Id, KeystorePtr)> for LocalIdKeystore<Id> {
+	fn from(inner: (Id, KeystorePtr)) -> LocalIdKeystore<Id> {
 		LocalIdKeystore(inner)
 	}
 }
@@ -209,11 +209,16 @@ pub(crate) fn global_topic<B: BlockT>(set_id: SetIdNumber) -> B::Hash {
 }
 
 /// Bridge between the underlying network service, gossiping consensus messages and Grandpa
-pub(crate) struct NetworkBridge<B: BlockT, N: Network<B>, S: Syncing<B>> {
+pub(crate) struct NetworkBridge<
+	B: BlockT,
+	N: Network<B>,
+	S: Syncing<B>,
+	Id: GrandpaAuthorityId = AuthorityId,
+> {
 	service: N,
 	sync: S,
 	gossip_engine: Arc<Mutex<GossipEngine<B>>>,
-	validator: Arc<GossipValidator<B>>,
+	validator: Arc<GossipValidator<B, Id>>,
 
 	/// Sender side of the neighbor packet channel.
 	///
@@ -224,7 +229,7 @@ pub(crate) struct NetworkBridge<B: BlockT, N: Network<B>, S: Syncing<B>> {
 	/// `NeighborPacketWorker` processing packets sent through the `NeighborPacketSender`.
 	// `NetworkBridge` is required to be clonable, thus one needs to be able to clone its
 	// children, thus one has to wrap `neighbor_packet_worker` with an `Arc` `Mutex`.
-	neighbor_packet_worker: Arc<Mutex<periodic::NeighborPacketWorker<B>>>,
+	neighbor_packet_worker: Arc<Mutex<periodic::NeighborPacketWorker<B, Id>>>,
 
 	/// Receiver side of the peer report stream populated by the gossip validator, forwarded to the
 	/// gossip engine.
@@ -237,9 +242,12 @@ pub(crate) struct NetworkBridge<B: BlockT, N: Network<B>, S: Syncing<B>> {
 	telemetry: Option<TelemetryHandle>,
 }
 
-impl<B: BlockT, N: Network<B>, S: Syncing<B>> Unpin for NetworkBridge<B, N, S> {}
+impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> Unpin
+	for NetworkBridge<B, N, S, Id>
+{
+}
 
-impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
+impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> NetworkBridge<B, N, S, Id> {
 	/// Create a new NetworkBridge to the given NetworkService. Returns the service
 	/// handle.
 	/// On creation it will register previous rounds' votes with the gossip
@@ -249,7 +257,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 		sync: S,
 		notification_service: Box<dyn NotificationService>,
 		config: crate::Config,
-		set_state: crate::environment::SharedVoterSetState<B>,
+		set_state: crate::environment::SharedVoterSetState<B, Id>,
 		prometheus_registry: Option<&Registry>,
 		telemetry: Option<TelemetryHandle>,
 	) -> Self {
@@ -281,13 +289,13 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 				validator.note_round(Round(round.number), |_, _| {});
 
 				for signed in round.votes.iter() {
-					let message = gossip::GossipMessage::Vote(gossip::VoteMessage::<B> {
+					let message = gossip::GossipMessage::Vote(gossip::VoteMessage::<B, Id> {
 						message: signed.clone(),
 						round: Round(round.number),
 						set_id: SetId(set_id),
 					});
 
-					gossip_engine.lock().register_gossip_message(topic, message.encode());
+					gossip_engine.lock().register_gossip_message(topic, message.encode_wire());
 				}
 
 				trace!(
@@ -317,7 +325,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 	}
 
 	/// Note the beginning of a new round to the `GossipValidator`.
-	pub(crate) fn note_round(&self, round: Round, set_id: SetId, voters: &VoterSet<AuthorityId>) {
+	pub(crate) fn note_round(&self, round: Round, set_id: SetId, voters: &VoterSet<Id>) {
 		// is a no-op if currently in that set.
 		self.validator.note_set(
 			set_id,
@@ -333,12 +341,15 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 	/// round messages to the network all within the current set.
 	pub(crate) fn round_communication(
 		&self,
-		keystore: Option<LocalIdKeystore>,
+		keystore: Option<LocalIdKeystore<Id>>,
 		round: Round,
 		set_id: SetId,
-		voters: Arc<VoterSet<AuthorityId>>,
-		has_voted: HasVoted<B::Header>,
-	) -> (impl Stream<Item = SignedMessage<B::Header>> + Unpin, OutgoingMessages<B>) {
+		voters: Arc<VoterSet<Id>>,
+		has_voted: HasVoted<B::Header, Id>,
+	) -> (
+		impl Stream<Item = SignedMessage<B::Header, Id::GrandpaSignature, Id>> + Unpin,
+		OutgoingMessages<B, Id>,
+	) {
 		self.note_round(round, set_id, &voters);
 
 		let keystore = keystore.and_then(|ks| {
@@ -354,7 +365,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 		let telemetry = self.telemetry.clone();
 		let incoming =
 			self.gossip_engine.lock().messages_for(topic).filter_map(move |notification| {
-				let decoded = GossipMessage::<B>::decode_all(&mut &notification.message[..]);
+				let decoded = GossipMessage::<B, Id>::decode_maybe_legacy(&notification.message);
 
 				match decoded {
 					Err(ref e) => {
@@ -369,7 +380,8 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 						if !voters.contains(&msg.message.id) {
 							debug!(
 								target: LOG_TARGET,
-								"Skipping message from unknown voter {}", msg.message.id
+								"Skipping message from unknown voter {}",
+								msg.message.id.display_id()
 							);
 							return future::ready(None)
 						}
@@ -381,7 +393,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 										telemetry;
 										CONSENSUS_INFO;
 										"afg.received_propose";
-										"voter" => ?format!("{}", msg.message.id),
+										"voter" => ?msg.message.id.display_id(),
 										"target_number" => ?propose.target_number,
 										"target_hash" => ?propose.target_hash,
 									);
@@ -391,7 +403,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 										telemetry;
 										CONSENSUS_INFO;
 										"afg.received_prevote";
-										"voter" => ?format!("{}", msg.message.id),
+										"voter" => ?msg.message.id.display_id(),
 										"target_number" => ?prevote.target_number,
 										"target_hash" => ?prevote.target_hash,
 									);
@@ -401,7 +413,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 										telemetry;
 										CONSENSUS_INFO;
 										"afg.received_precommit";
-										"voter" => ?format!("{}", msg.message.id),
+										"voter" => ?msg.message.id.display_id(),
 										"target_number" => ?precommit.target_number,
 										"target_hash" => ?precommit.target_hash,
 									);
@@ -419,7 +431,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			});
 
 		let (tx, out_rx) = mpsc::channel(0);
-		let outgoing = OutgoingMessages::<B> {
+		let outgoing = OutgoingMessages::<B, Id> {
 			keystore,
 			round: round.0,
 			set_id: set_id.0,
@@ -441,11 +453,11 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 	pub(crate) fn global_communication(
 		&self,
 		set_id: SetId,
-		voters: Arc<VoterSet<AuthorityId>>,
+		voters: Arc<VoterSet<Id>>,
 		is_voter: bool,
 	) -> (
-		impl Stream<Item = CommunicationIn<B>>,
-		impl Sink<CommunicationOutH<B, B::Hash>, Error = Error> + Unpin,
+		impl Stream<Item = CommunicationIn<B, Id>>,
+		impl Sink<CommunicationOutH<B, B::Hash, Id>, Error = Error> + Unpin,
 	) {
 		self.validator.note_set(
 			set_id,
@@ -463,7 +475,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			self.telemetry.clone(),
 		);
 
-		let outgoing = CommitsOut::<B>::new(
+		let outgoing = CommitsOut::<B, Id>::new(
 			self.gossip_engine.clone(),
 			set_id.0,
 			is_voter,
@@ -496,14 +508,16 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 	}
 }
 
-impl<B: BlockT, N: Network<B>, S: Syncing<B>> Future for NetworkBridge<B, N, S> {
+impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> Future
+	for NetworkBridge<B, N, S, Id>
+{
 	type Output = Result<(), Error>;
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
 		loop {
 			match self.neighbor_packet_worker.lock().poll_next_unpin(cx) {
 				Poll::Ready(Some((to, packet))) => {
-					self.gossip_engine.lock().send_message(to, packet.encode());
+					self.gossip_engine.lock().send_message(to, packet.encode_wire());
 				},
 				Poll::Ready(None) =>
 					return Poll::Ready(Err(Error::Network(
@@ -536,24 +550,24 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> Future for NetworkBridge<B, N, S> 
 	}
 }
 
-fn incoming_global<B: BlockT>(
+fn incoming_global<B: BlockT, Id: GrandpaAuthorityId>(
 	gossip_engine: Arc<Mutex<GossipEngine<B>>>,
 	topic: B::Hash,
-	voters: Arc<VoterSet<AuthorityId>>,
-	gossip_validator: Arc<GossipValidator<B>>,
+	voters: Arc<VoterSet<Id>>,
+	gossip_validator: Arc<GossipValidator<B, Id>>,
 	neighbor_sender: periodic::NeighborPacketSender<B>,
 	telemetry: Option<TelemetryHandle>,
-) -> impl Stream<Item = CommunicationIn<B>> {
+) -> impl Stream<Item = CommunicationIn<B, Id>> {
 	let process_commit = {
 		let telemetry = telemetry.clone();
-		move |msg: FullCommitMessage<B>,
+		move |msg: FullCommitMessage<B, Id>,
 		      mut notification: sc_network_gossip::TopicNotification,
 		      gossip_engine: &Arc<Mutex<GossipEngine<B>>>,
-		      gossip_validator: &Arc<GossipValidator<B>>,
-		      voters: &VoterSet<AuthorityId>| {
+		      gossip_validator: &Arc<GossipValidator<B, Id>>,
+		      voters: &VoterSet<Id>| {
 			if voters.len().get() <= TELEMETRY_VOTERS_LIMIT {
 				let precommits_signed_by: Vec<String> =
-					msg.message.auth_data.iter().map(move |(_, a)| format!("{}", a)).collect();
+					msg.message.auth_data.iter().map(move |(_, a)| a.display_id()).collect();
 
 				telemetry!(
 					telemetry;
@@ -565,7 +579,7 @@ fn incoming_global<B: BlockT>(
 				);
 			}
 
-			if let Err(cost) = check_compact_commit::<B>(
+			if let Err(cost) = check_compact_commit::<B, Id>(
 				&msg.message,
 				voters,
 				msg.round,
@@ -614,15 +628,16 @@ fn incoming_global<B: BlockT>(
 		}
 	};
 
-	let process_catch_up = move |msg: FullCatchUpMessage<B>,
+	let process_catch_up = move |msg: FullCatchUpMessage<B, Id>,
 	                             mut notification: sc_network_gossip::TopicNotification,
 	                             gossip_engine: &Arc<Mutex<GossipEngine<B>>>,
-	                             gossip_validator: &Arc<GossipValidator<B>>,
-	                             voters: &VoterSet<AuthorityId>| {
+	                             gossip_validator: &Arc<GossipValidator<B, Id>>,
+	                             voters: &VoterSet<Id>| {
 		let gossip_validator = gossip_validator.clone();
 		let gossip_engine = gossip_engine.clone();
 
-		if let Err(cost) = check_catch_up::<B>(&msg.message, voters, msg.set_id, telemetry.clone())
+		if let Err(cost) =
+			check_catch_up::<B, Id>(&msg.message, voters, msg.set_id, telemetry.clone())
 		{
 			if let Some(who) = notification.sender {
 				gossip_engine.lock().report(who, cost);
@@ -653,7 +668,7 @@ fn incoming_global<B: BlockT>(
 		.messages_for(topic)
 		.filter_map(|notification| {
 			// this could be optimized by decoding piecewise.
-			let decoded = GossipMessage::<B>::decode_all(&mut &notification.message[..]);
+			let decoded = GossipMessage::<B, Id>::decode_maybe_legacy(&notification.message);
 			if let Err(ref e) = decoded {
 				trace!(
 					target: LOG_TARGET,
@@ -678,7 +693,9 @@ fn incoming_global<B: BlockT>(
 		})
 }
 
-impl<B: BlockT, N: Network<B>, S: Syncing<B>> Clone for NetworkBridge<B, N, S> {
+impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> Clone
+	for NetworkBridge<B, N, S, Id>
+{
 	fn clone(&self) -> Self {
 		NetworkBridge {
 			service: self.service.clone(),
@@ -708,19 +725,21 @@ pub struct SetId(pub SetIdNumber);
 /// use the same raw message and key to sign. This is currently true for
 /// `ed25519` and `BLS` signatures (which we might use in the future), care must
 /// be taken when switching to different key types.
-pub(crate) struct OutgoingMessages<Block: BlockT> {
+pub(crate) struct OutgoingMessages<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	round: RoundNumber,
 	set_id: SetIdNumber,
-	keystore: Option<LocalIdKeystore>,
-	sender: mpsc::Sender<SignedMessage<Block::Header>>,
+	keystore: Option<LocalIdKeystore<Id>>,
+	sender: mpsc::Sender<SignedMessage<Block::Header, Id::GrandpaSignature, Id>>,
 	network: Arc<Mutex<GossipEngine<Block>>>,
-	has_voted: HasVoted<Block::Header>,
+	has_voted: HasVoted<Block::Header, Id>,
 	telemetry: Option<TelemetryHandle>,
 }
 
-impl<B: BlockT> Unpin for OutgoingMessages<B> {}
+impl<B: BlockT, Id: GrandpaAuthorityId> Unpin for OutgoingMessages<B, Id> {}
 
-impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
+	for OutgoingMessages<Block, Id>
+{
 	type Error = Error;
 
 	fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
@@ -757,7 +776,7 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 		// when locals exist, sign messages on import
 		if let Some(ref keystore) = self.keystore {
 			let target_hash = *(msg.target().0);
-			let signed = sp_consensus_grandpa::sign_message(
+			let signed = sp_consensus_grandpa::sign_message_generic(
 				keystore.keystore(),
 				msg,
 				keystore.local_id().clone(),
@@ -771,7 +790,7 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 				))
 			})?;
 
-			let message = GossipMessage::Vote(VoteMessage::<Block> {
+			let message = GossipMessage::Vote(VoteMessage::<Block, Id> {
 				message: signed.clone(),
 				round: Round(self.round),
 				set_id: SetId(self.set_id),
@@ -797,7 +816,7 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 
 			// propagate the message to peers
 			let topic = round_topic::<Block>(self.round, self.set_id);
-			self.network.lock().gossip_message(topic, message.encode(), false);
+			self.network.lock().gossip_message(topic, message.encode_wire(), false);
 
 			// forward the message to the inner sender.
 			return self.sender.start_send(signed).map_err(|e| {
@@ -823,9 +842,9 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 
 // checks a compact commit. returns the cost associated with processing it if
 // the commit was bad.
-fn check_compact_commit<Block: BlockT>(
-	msg: &CompactCommit<Block::Header>,
-	voters: &VoterSet<AuthorityId>,
+fn check_compact_commit<Block: BlockT, Id: GrandpaAuthorityId>(
+	msg: &CompactCommit<Block::Header, Id::GrandpaSignature, Id>,
+	voters: &VoterSet<Id>,
 	round: Round,
 	set_id: SetId,
 	telemetry: Option<&TelemetryHandle>,
@@ -843,7 +862,7 @@ fn check_compact_commit<Block: BlockT>(
 				return Err(cost::MALFORMED_COMMIT)
 			}
 		} else {
-			debug!(target: LOG_TARGET, "Skipping commit containing unknown voter {}", id);
+			debug!(target: LOG_TARGET, "Skipping commit containing unknown voter {}", id.display_id());
 			return Err(cost::MALFORMED_COMMIT)
 		}
 	}
@@ -858,7 +877,7 @@ fn check_compact_commit<Block: BlockT>(
 		use crate::communication::gossip::Misbehavior;
 		use finality_grandpa::Message as GrandpaMessage;
 
-		if !sp_consensus_grandpa::check_message_signature_with_buffer(
+		if !sp_consensus_grandpa::check_message_signature_with_buffer_generic(
 			&GrandpaMessage::Precommit(precommit.clone()),
 			id,
 			sig,
@@ -866,7 +885,7 @@ fn check_compact_commit<Block: BlockT>(
 			set_id.0,
 			&mut buf,
 		) {
-			debug!(target: LOG_TARGET, "Bad commit message signature {}", id);
+			debug!(target: LOG_TARGET, "Bad commit message signature {}", id.display_id());
 			telemetry!(
 				telemetry;
 				CONSENSUS_DEBUG;
@@ -889,9 +908,9 @@ fn check_compact_commit<Block: BlockT>(
 
 // checks a catch up. returns the cost associated with processing it if
 // the catch up was bad.
-fn check_catch_up<Block: BlockT>(
-	msg: &CatchUp<Block::Header>,
-	voters: &VoterSet<AuthorityId>,
+fn check_catch_up<Block: BlockT, Id: GrandpaAuthorityId>(
+	msg: &CatchUp<Block::Header, Id::GrandpaSignature, Id>,
+	voters: &VoterSet<Id>,
 	set_id: SetId,
 	telemetry: Option<TelemetryHandle>,
 ) -> Result<(), ReputationChange> {
@@ -900,9 +919,9 @@ fn check_catch_up<Block: BlockT>(
 	let full_threshold = (f + voters.total_weight()).0;
 
 	// check total weight is not out of range for a set of votes.
-	fn check_weight<'a>(
-		voters: &'a VoterSet<AuthorityId>,
-		votes: impl Iterator<Item = &'a AuthorityId>,
+	fn check_weight<'a, Id: GrandpaAuthorityId + 'a>(
+		voters: &'a VoterSet<Id>,
+		votes: impl Iterator<Item = &'a Id>,
 		full_threshold: u64,
 	) -> Result<(), ReputationChange> {
 		let mut total_weight = 0;
@@ -916,7 +935,8 @@ fn check_catch_up<Block: BlockT>(
 			} else {
 				debug!(
 					target: LOG_TARGET,
-					"Skipping catch up message containing unknown voter {}", id
+					"Skipping catch up message containing unknown voter {}",
+					id.display_id()
 				);
 				return Err(cost::MALFORMED_CATCH_UP)
 			}
@@ -933,7 +953,7 @@ fn check_catch_up<Block: BlockT>(
 
 	check_weight(voters, msg.precommits.iter().map(|vote| &vote.id), full_threshold)?;
 
-	fn check_signatures<'a, B, I>(
+	fn check_signatures<'a, B, Id, I>(
 		messages: I,
 		round: RoundNumber,
 		set_id: SetIdNumber,
@@ -943,17 +963,18 @@ fn check_catch_up<Block: BlockT>(
 	) -> Result<usize, ReputationChange>
 	where
 		B: BlockT,
-		I: Iterator<Item = (Message<B::Header>, &'a AuthorityId, &'a AuthoritySignature)>,
+		Id: GrandpaAuthorityId + 'a,
+		I: Iterator<Item = (Message<B::Header>, &'a Id, &'a Id::GrandpaSignature)>,
 	{
 		use crate::communication::gossip::Misbehavior;
 
 		for (msg, id, sig) in messages {
 			signatures_checked += 1;
 
-			if !sp_consensus_grandpa::check_message_signature_with_buffer(
+			if !sp_consensus_grandpa::check_message_signature_with_buffer_generic(
 				&msg, id, sig, round, set_id, buf,
 			) {
-				debug!(target: LOG_TARGET, "Bad catch up message signature {}", id);
+				debug!(target: LOG_TARGET, "Bad catch up message signature {}", id.display_id());
 				telemetry!(
 					telemetry;
 					CONSENSUS_DEBUG;
@@ -976,7 +997,7 @@ fn check_catch_up<Block: BlockT>(
 	let mut buf = Vec::new();
 
 	// check signatures on all contained prevotes.
-	let signatures_checked = check_signatures::<Block, _>(
+	let signatures_checked = check_signatures::<Block, Id, _>(
 		msg.prevotes.iter().map(|vote| {
 			(finality_grandpa::Message::Prevote(vote.prevote.clone()), &vote.id, &vote.signature)
 		}),
@@ -988,7 +1009,7 @@ fn check_catch_up<Block: BlockT>(
 	)?;
 
 	// check signatures on all contained precommits.
-	check_signatures::<Block, _>(
+	check_signatures::<Block, Id, _>(
 		msg.precommits.iter().map(|vote| {
 			(
 				finality_grandpa::Message::Precommit(vote.precommit.clone()),
@@ -1007,22 +1028,22 @@ fn check_catch_up<Block: BlockT>(
 }
 
 /// An output sink for commit messages.
-struct CommitsOut<Block: BlockT> {
+struct CommitsOut<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	network: Arc<Mutex<GossipEngine<Block>>>,
 	set_id: SetId,
 	is_voter: bool,
-	gossip_validator: Arc<GossipValidator<Block>>,
+	gossip_validator: Arc<GossipValidator<Block, Id>>,
 	neighbor_sender: periodic::NeighborPacketSender<Block>,
 	telemetry: Option<TelemetryHandle>,
 }
 
-impl<Block: BlockT> CommitsOut<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> CommitsOut<Block, Id> {
 	/// Create a new commit output stream.
 	pub(crate) fn new(
 		network: Arc<Mutex<GossipEngine<Block>>>,
 		set_id: SetIdNumber,
 		is_voter: bool,
-		gossip_validator: Arc<GossipValidator<Block>>,
+		gossip_validator: Arc<GossipValidator<Block, Id>>,
 		neighbor_sender: periodic::NeighborPacketSender<Block>,
 		telemetry: Option<TelemetryHandle>,
 	) -> Self {
@@ -1037,7 +1058,9 @@ impl<Block: BlockT> CommitsOut<Block> {
 	}
 }
 
-impl<Block: BlockT> Sink<(RoundNumber, Commit<Block::Header>)> for CommitsOut<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId>
+	Sink<(RoundNumber, Commit<Block::Header, Id::GrandpaSignature, Id>)> for CommitsOut<Block, Id>
+{
 	type Error = Error;
 
 	fn poll_ready(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<(), Self::Error>> {
@@ -1046,7 +1069,7 @@ impl<Block: BlockT> Sink<(RoundNumber, Commit<Block::Header>)> for CommitsOut<Bl
 
 	fn start_send(
 		self: Pin<&mut Self>,
-		input: (RoundNumber, Commit<Block::Header>),
+		input: (RoundNumber, Commit<Block::Header, Id::GrandpaSignature, Id>),
 	) -> Result<(), Self::Error> {
 		if !self.is_voter {
 			return Ok(())
@@ -1068,14 +1091,14 @@ impl<Block: BlockT> Sink<(RoundNumber, Commit<Block::Header>)> for CommitsOut<Bl
 			.map(|signed| (signed.precommit, (signed.signature, signed.id)))
 			.unzip();
 
-		let compact_commit = CompactCommit::<Block::Header> {
+		let compact_commit = CompactCommit::<Block::Header, Id::GrandpaSignature, Id> {
 			target_hash: commit.target_hash,
 			target_number: commit.target_number,
 			precommits,
 			auth_data,
 		};
 
-		let message = GossipMessage::Commit(FullCommitMessage::<Block> {
+		let message = GossipMessage::Commit(FullCommitMessage::<Block, Id> {
 			round,
 			set_id: self.set_id,
 			message: compact_commit,
@@ -1091,7 +1114,7 @@ impl<Block: BlockT> Sink<(RoundNumber, Commit<Block::Header>)> for CommitsOut<Bl
 			commit.target_number,
 			|to, neighbor| self.neighbor_sender.send(to, neighbor),
 		);
-		self.network.lock().gossip_message(topic, message.encode(), false);
+		self.network.lock().gossip_message(topic, message.encode_wire(), false);
 
 		Ok(())
 	}

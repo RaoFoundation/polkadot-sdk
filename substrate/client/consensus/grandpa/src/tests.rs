@@ -2245,7 +2245,7 @@ async fn imports_justification_for_regular_blocks_on_import() {
 			precommits: vec![precommit],
 		};
 
-		GrandpaJustification::from_commit(&full_client, round, commit).unwrap()
+		GrandpaJustification::<Block>::from_commit(&full_client, round, commit).unwrap()
 	};
 
 	let generate_and_import_block_with_justification = |parent| {
@@ -2476,4 +2476,407 @@ async fn revert_prunes_authority_changes() {
 		.map(|(_, n, _)| *n)
 		.collect();
 	assert_eq!(changes_num, [21, 27]);
+}
+
+mod generic_authority_id_tests {
+	use super::*;
+	use crate::{
+		authorities::{DelayKind, PendingChange},
+		communication::gossip::{GossipMessage, VoteMessage},
+		warp_proof::{HardForks, NetworkProvider},
+	};
+	use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+	use sc_block_builder::BlockBuilderBuilder;
+	use sc_network_sync::strategy::warp::{EncodedVerificationResult, WarpSyncProvider};
+	use sp_consensus_grandpa::{
+		AuthoritySignature, ConsensusLog, GrandpaAuthorityId, ScheduledChange, GRANDPA_ENGINE_ID,
+		KEY_TYPE,
+	};
+	use sp_core::{crypto::CryptoTypeId, H256};
+	use sp_keyring::Ed25519Keyring;
+	use sp_runtime::{scale_info::TypeInfo, KeyTypeId, RuntimeAppPublic};
+	use substrate_test_runtime_client::{
+		runtime::Header, ClientBlockImportExt, ClientExt, DefaultTestClientBuilderExt,
+		TestClientBuilder, TestClientBuilderExt,
+	};
+
+	const TEST_PQ_CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"tpqg");
+
+	#[derive(
+		Clone,
+		Debug,
+		PartialEq,
+		Eq,
+		PartialOrd,
+		Ord,
+		Hash,
+		Encode,
+		Decode,
+		DecodeWithMemTracking,
+		TypeInfo,
+		MaxEncodedLen,
+	)]
+	#[scale_info(crate = sp_runtime::scale_info)]
+	enum TestHybridId {
+		Ed25519(AuthorityId),
+		CustomPq([u8; 64]),
+	}
+
+	#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, TypeInfo)]
+	#[scale_info(crate = sp_runtime::scale_info)]
+	enum TestHybridSig {
+		Ed25519(AuthoritySignature),
+		CustomPq([u8; 96]),
+	}
+
+	fn test_pq_sign(pk: &[u8; 64], msg: &[u8]) -> [u8; 96] {
+		let h1 = sp_crypto_hashing::blake2_256(&[&pk[..], msg].concat());
+		let h2 = sp_crypto_hashing::blake2_256(&[msg, &pk[..]].concat());
+		let h3 = sp_crypto_hashing::blake2_256(&[&h1[..], &h2[..]].concat());
+		let mut sig = [0u8; 96];
+		sig[..32].copy_from_slice(&h1);
+		sig[32..64].copy_from_slice(&h2);
+		sig[64..96].copy_from_slice(&h3);
+		sig
+	}
+
+	impl RuntimeAppPublic for TestHybridId {
+		const ID: KeyTypeId = KEY_TYPE;
+		type Signature = TestHybridSig;
+
+		fn all() -> Vec<Self> {
+			Vec::new()
+		}
+
+		fn generate_pair(_seed: Option<Vec<u8>>) -> Self {
+			Self::CustomPq([0u8; 64])
+		}
+
+		fn sign<M: AsRef<[u8]>>(&self, msg: &M) -> Option<Self::Signature> {
+			match self {
+				Self::Ed25519(id) => id.sign(msg).map(TestHybridSig::Ed25519),
+				Self::CustomPq(pk) => Some(TestHybridSig::CustomPq(test_pq_sign(pk, msg.as_ref()))),
+			}
+		}
+
+		fn verify<M: AsRef<[u8]>>(&self, msg: &M, signature: &Self::Signature) -> bool {
+			match (self, signature) {
+				(Self::Ed25519(id), TestHybridSig::Ed25519(sig)) => id.verify(msg, sig),
+				(Self::CustomPq(pk), TestHybridSig::CustomPq(sig)) =>
+					&test_pq_sign(pk, msg.as_ref()) == sig,
+				_ => false,
+			}
+		}
+
+		fn generate_proof_of_possession(&mut self) -> Option<Self::Signature> {
+			None
+		}
+
+		fn verify_proof_of_possession(&self, _pop: &Self::Signature) -> bool {
+			false
+		}
+
+		fn to_raw_vec(&self) -> Vec<u8> {
+			self.raw_public_bytes().to_vec()
+		}
+	}
+
+	impl GrandpaAuthorityId for TestHybridId {
+		type GrandpaSignature = TestHybridSig;
+
+		fn crypto_id(&self) -> CryptoTypeId {
+			match self {
+				Self::Ed25519(id) => id.crypto_id(),
+				Self::CustomPq(_) => TEST_PQ_CRYPTO_ID,
+			}
+		}
+
+		fn raw_public_bytes(&self) -> &[u8] {
+			match self {
+				Self::Ed25519(id) => id.raw_public_bytes(),
+				Self::CustomPq(pk) => &pk[..],
+			}
+		}
+
+		fn decode_signature(&self, raw: &[u8]) -> Option<Self::GrandpaSignature> {
+			match self {
+				Self::Ed25519(id) => id.decode_signature(raw).map(TestHybridSig::Ed25519),
+				Self::CustomPq(_) => raw.try_into().ok().map(TestHybridSig::CustomPq),
+			}
+		}
+
+		fn from_legacy_ed25519(id: AuthorityId) -> Option<Self> {
+			Some(Self::Ed25519(id))
+		}
+
+		fn from_legacy_ed25519_sig(sig: AuthoritySignature) -> Option<Self::GrandpaSignature> {
+			Some(TestHybridSig::Ed25519(sig))
+		}
+
+		fn as_legacy_ed25519(&self) -> Option<AuthorityId> {
+			match self {
+				Self::Ed25519(id) => Some(id.clone()),
+				Self::CustomPq(_) => None,
+			}
+		}
+
+		fn as_legacy_ed25519_sig(sig: &Self::GrandpaSignature) -> Option<AuthoritySignature> {
+			match sig {
+				TestHybridSig::Ed25519(sig) => Some(sig.clone()),
+				TestHybridSig::CustomPq(_) => None,
+			}
+		}
+
+		fn display_id(&self) -> String {
+			match self {
+				Self::Ed25519(id) => id.display_id(),
+				Self::CustomPq(pk) => format!("pq:0x{:02x}{:02x}", pk[0], pk[1]),
+			}
+		}
+	}
+
+	#[test]
+	fn scheduled_change_digest_decodes_legacy_and_hybrid_unambiguously() {
+		// Deliberately start legacy Ed25519 public key with 0x00 (which equals the Ed25519 enum
+		// discriminant of TestHybridId) to prove decode_all avoids prefix ambiguity.
+		let zero_prefix_ed: AuthorityId = sp_core::ed25519::Public::from_raw([0u8; 32]).into();
+		let legacy_log: ConsensusLog<u64, AuthorityId> =
+			ConsensusLog::ScheduledChange(ScheduledChange {
+				next_authorities: vec![(zero_prefix_ed.clone(), 1)],
+				delay: 0,
+			});
+		let legacy_header = Header::new(
+			1,
+			H256::zero(),
+			H256::zero(),
+			H256::zero(),
+			sp_runtime::generic::Digest {
+				logs: vec![DigestItem::Consensus(GRANDPA_ENGINE_ID, legacy_log.encode())],
+			},
+		);
+		let decoded_legacy =
+			find_scheduled_change_generic::<Block, TestHybridId>(&legacy_header).unwrap();
+		assert_eq!(decoded_legacy.next_authorities, vec![(TestHybridId::Ed25519(zero_prefix_ed), 1)]);
+
+		let pq_id = TestHybridId::CustomPq([0x42u8; 64]);
+		let pq_log: ConsensusLog<u64, TestHybridId> =
+			ConsensusLog::ScheduledChange(ScheduledChange {
+				next_authorities: vec![(pq_id.clone(), 1)],
+				delay: 0,
+			});
+		let pq_header = Header::new(
+			2,
+			H256::zero(),
+			H256::zero(),
+			H256::zero(),
+			sp_runtime::generic::Digest {
+				logs: vec![DigestItem::Consensus(GRANDPA_ENGINE_ID, pq_log.encode())],
+			},
+		);
+		let decoded_pq = find_scheduled_change_generic::<Block, TestHybridId>(&pq_header).unwrap();
+		assert_eq!(decoded_pq.next_authorities, vec![(pq_id, 1)]);
+	}
+
+	#[test]
+	fn aux_schema_v3_to_v4_migration_and_ed25519_to_pq_warp_sync_cutover() {
+		let builder = TestClientBuilder::new();
+		let backend = builder.backend();
+		let client = Arc::new(builder.build());
+
+		let alice = Ed25519Keyring::Alice;
+		let alice_legacy: AuthorityId = alice.public().into();
+		let alice_hybrid = TestHybridId::Ed25519(alice_legacy.clone());
+		let pq_pk = [0x99u8; 64];
+		let pq_id = TestHybridId::CustomPq(pq_pk);
+
+		// 1. Seed a legacy v3 DB with a pending standard change in ForkTree.
+		let genesis_hash = client.info().genesis_hash;
+		let legacy_data = aux_schema::load_persistent::<Block, _, _>(
+			&*client,
+			genesis_hash,
+			0,
+			|| Ok(vec![(alice_legacy.clone(), 1)]),
+		)
+		.unwrap();
+		assert_eq!(
+			aux_schema::load_decode::<_, u32>(&*client, b"grandpa_schema_version").unwrap(),
+			Some(3),
+		);
+		drop(legacy_data);
+
+		// 2. Re-open with TestHybridId: must auto-migrate v3 -> v4.
+		let migrated = aux_schema::load_persistent_generic::<Block, _, _, TestHybridId>(
+			&*client,
+			genesis_hash,
+			0,
+			|| unreachable!("must migrate from v3 instead of reinitializing genesis"),
+		)
+		.unwrap();
+		assert_eq!(
+			aux_schema::load_decode::<_, u32>(&*client, b"grandpa_schema_version").unwrap(),
+			Some(4),
+		);
+		assert_eq!(migrated.authority_set.inner().current_authorities, vec![(alice_hybrid.clone(), 1)]);
+
+		// 3. Build block 1 with ScheduledChange(Ed25519 -> CustomPq), finalized by Ed25519
+		//    (stored in legacy wire format).
+		let mut b1 = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.info().best_hash)
+			.with_parent_block_number(client.info().best_number)
+			.build()
+			.unwrap();
+		let cutover_digest = DigestItem::Consensus(
+			GRANDPA_ENGINE_ID,
+			ConsensusLog::<u64, TestHybridId>::ScheduledChange(ScheduledChange {
+				delay: 0,
+				next_authorities: vec![(pq_id.clone(), 1)],
+			})
+			.encode(),
+		);
+		b1.push_deposit_log_digest_item(cutover_digest).unwrap();
+		let block1 = b1.build().unwrap().block;
+		let hash1 = block1.hash();
+		futures::executor::block_on(client.import(BlockOrigin::Own, block1)).unwrap();
+
+		let precommit1 = finality_grandpa::Precommit { target_hash: hash1, target_number: 1 };
+		let payload1 = sp_consensus_grandpa::localized_payload(
+			1,
+			0,
+			&finality_grandpa::Message::Precommit(precommit1.clone()),
+		);
+		let sig1: AuthoritySignature = alice.sign(&payload1).into();
+		let just1 = GrandpaJustification::<Block, TestHybridId>::from_commit(
+			&client,
+			1,
+			finality_grandpa::Commit {
+				target_hash: hash1,
+				target_number: 1,
+				precommits: vec![finality_grandpa::SignedPrecommit {
+					precommit: precommit1.clone(),
+					signature: TestHybridSig::Ed25519(sig1.clone()),
+					id: alice_hybrid.clone(),
+				}],
+			},
+		)
+		.unwrap();
+		// Wire format of pre-cutover Ed25519 justification must equal legacy Ed25519 encoding!
+		let legacy_just1 = GrandpaJustification::<Block, AuthorityId>::from_commit(
+			&client,
+			1,
+			finality_grandpa::Commit {
+				target_hash: hash1,
+				target_number: 1,
+				precommits: vec![finality_grandpa::SignedPrecommit {
+					precommit: precommit1,
+					signature: sig1,
+					id: alice_legacy.clone(),
+				}],
+			},
+		)
+		.unwrap();
+		assert_eq!(just1.encode_wire(), legacy_just1.encode());
+		ClientExt::finalize_block(&*client, hash1, Some((GRANDPA_ENGINE_ID, just1.encode_wire())))
+			.unwrap();
+
+		// Exercise AuthoritySet ForkTree transition from Ed25519 -> CustomPq.
+		{
+			let mut set = migrated.authority_set.inner();
+			set.add_pending_change(
+				PendingChange {
+					next_authorities: vec![(pq_id.clone(), 1)],
+					delay: 0,
+					canon_height: 1,
+					canon_hash: hash1,
+					delay_kind: DelayKind::Finalized,
+				},
+				&|_, _| Ok::<_, std::io::Error>(false),
+			)
+			.unwrap();
+			let status = set
+				.apply_standard_changes(hash1, 1, &|_, _| Ok::<_, std::io::Error>(false), false, None)
+				.unwrap();
+			assert!(status.changed);
+			assert_eq!(status.new_set_block, Some((hash1, 1)));
+			assert_eq!(set.set_id, 1);
+			assert_eq!(set.current_authorities, vec![(pq_id.clone(), 1)]);
+		}
+
+		// 4. Build block 2 finalized by CustomPq (set_id = 1).
+		let block2 = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(hash1)
+			.with_parent_block_number(1)
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		let hash2 = block2.hash();
+		futures::executor::block_on(client.import(BlockOrigin::Own, block2)).unwrap();
+
+		let precommit2 = finality_grandpa::Precommit { target_hash: hash2, target_number: 2 };
+		let payload2 = sp_consensus_grandpa::localized_payload(
+			1,
+			1,
+			&finality_grandpa::Message::Precommit(precommit2.clone()),
+		);
+		let pq_sig2 = TestHybridSig::CustomPq(test_pq_sign(&pq_pk, &payload2));
+		let just2 = GrandpaJustification::<Block, TestHybridId>::from_commit(
+			&client,
+			1,
+			finality_grandpa::Commit {
+				target_hash: hash2,
+				target_number: 2,
+				precommits: vec![finality_grandpa::SignedPrecommit {
+					precommit: precommit2.clone(),
+					signature: pq_sig2.clone(),
+					id: pq_id.clone(),
+				}],
+			},
+		)
+		.unwrap();
+		just2.verify(1, &vec![(pq_id.clone(), 1)]).unwrap();
+		ClientExt::finalize_block(&*client, hash2, Some((GRANDPA_ENGINE_ID, just2.encode_wire())))
+			.unwrap();
+		client
+			.lock_import_and_run(|import_op| {
+				aux_schema::update_best_justification(&just2, |insert| {
+					sc_client_api::apply_aux(import_op, insert, &[])
+				})
+			})
+			.unwrap();
+
+		// 5. Verify GossipMessage wire encoding/decoding for both Ed25519 (legacy wire) and CustomPq.
+		let pq_vote_msg = GossipMessage::<Block, TestHybridId>::Vote(VoteMessage {
+			round: communication::Round(1),
+			set_id: communication::SetId(1),
+			message: finality_grandpa::SignedMessage {
+				message: finality_grandpa::Message::Precommit(precommit2),
+				signature: pq_sig2,
+				id: pq_id.clone(),
+			},
+		});
+		let pq_wire = pq_vote_msg.encode_wire();
+		let decoded_pq_vote = GossipMessage::<Block, TestHybridId>::decode_maybe_legacy(&pq_wire).unwrap();
+		assert!(matches!(decoded_pq_vote, GossipMessage::Vote(v) if v.message.id == pq_id));
+
+		// 6. Verify WarpSyncProof across Ed25519 (set 0) -> CustomPq (set 1) via NetworkProvider::verify_encoded!
+		let provider = NetworkProvider::<Block, _, TestHybridId>::new(
+			backend,
+			migrated.authority_set.clone(),
+			HardForks::new_hard_forked_authorities(vec![]),
+		);
+		let encoded_proof = provider.generate(genesis_hash).unwrap();
+		let genesis_auths_encoded = vec![(alice_hybrid, 1u64)].encode();
+		let res = provider.verify_encoded(&encoded_proof, 0, genesis_auths_encoded).unwrap();
+		match res {
+			EncodedVerificationResult::Complete(next_set_id, next_auths_bytes, target_header) => {
+				assert_eq!(next_set_id, 1);
+				assert_eq!(target_header.hash(), hash2);
+				let next_auths: AuthorityList<TestHybridId> =
+					Decode::decode(&mut &next_auths_bytes[..]).unwrap();
+				assert_eq!(next_auths, vec![(pq_id, 1)]);
+			},
+			EncodedVerificationResult::Partial(..) => panic!("expected Complete warp proof"),
+		}
+	}
 }

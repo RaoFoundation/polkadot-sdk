@@ -33,7 +33,7 @@ use sc_telemetry::TelemetryHandle;
 use sc_utils::mpsc::TracingUnboundedReceiver;
 use sp_blockchain::HeaderMetadata;
 use sp_consensus::SelectChain;
-use sp_consensus_grandpa::AuthorityId;
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 use sp_keystore::KeystorePtr;
 use sp_runtime::traits::{Block as BlockT, NumberFor};
 
@@ -68,22 +68,28 @@ where
 	}
 }
 
-fn grandpa_observer<BE, Block: BlockT, Client, S, F>(
+fn grandpa_observer<BE, Block: BlockT, Client, S, F, Id>(
 	client: &Arc<Client>,
-	authority_set: &SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-	voters: &Arc<VoterSet<AuthorityId>>,
-	justification_sender: &Option<GrandpaJustificationSender<Block>>,
+	authority_set: &SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+	voters: &Arc<VoterSet<Id>>,
+	justification_sender: &Option<GrandpaJustificationSender<Block, Id>>,
 	last_finalized_number: NumberFor<Block>,
 	commits: S,
 	note_round: F,
 	telemetry: Option<TelemetryHandle>,
-) -> impl Future<Output = Result<(), CommandOrError<Block::Hash, NumberFor<Block>>>>
+) -> impl Future<Output = Result<(), CommandOrError<Block::Hash, NumberFor<Block>, Id>>>
 where
 	NumberFor<Block>: BlockNumberOps,
-	S: Stream<Item = Result<CommunicationIn<Block>, CommandOrError<Block::Hash, NumberFor<Block>>>>,
+	S: Stream<
+		Item = Result<
+			CommunicationIn<Block, Id>,
+			CommandOrError<Block::Hash, NumberFor<Block>, Id>,
+		>,
+	>,
 	F: Fn(u64),
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
+	Id: GrandpaAuthorityId,
 {
 	let authority_set = authority_set.clone();
 	let client = client.clone();
@@ -164,9 +170,9 @@ where
 /// already been instantiated with `block_import`.
 /// NOTE: this is currently not part of the crate's public API since we don't consider
 /// it stable enough to use on a live network.
-pub fn run_grandpa_observer<BE, Block: BlockT, Client, N, S, SC>(
+pub fn run_grandpa_observer<BE, Block: BlockT, Client, N, S, SC, Id>(
 	config: Config,
-	link: LinkHalf<Block, Client, SC>,
+	link: LinkHalf<Block, Client, SC, Id>,
 	network: N,
 	sync: S,
 	notification_service: Box<dyn NotificationService>,
@@ -178,6 +184,7 @@ where
 	SC: SelectChain<Block>,
 	NumberFor<Block>: BlockNumberOps,
 	Client: ClientForGrandpa<Block, BE> + 'static,
+	Id: GrandpaAuthorityId,
 {
 	let LinkHalf {
 		client,
@@ -217,35 +224,44 @@ where
 
 /// Future that powers the observer.
 #[must_use]
-struct ObserverWork<B: BlockT, BE, Client, N: NetworkT<B>, S: SyncingT<B>> {
-	observer:
-		Pin<Box<dyn Future<Output = Result<(), CommandOrError<B::Hash, NumberFor<B>>>> + Send>>,
+struct ObserverWork<
+	B: BlockT,
+	BE,
+	Client,
+	N: NetworkT<B>,
+	S: SyncingT<B>,
+	Id: GrandpaAuthorityId = AuthorityId,
+> {
+	observer: Pin<
+		Box<dyn Future<Output = Result<(), CommandOrError<B::Hash, NumberFor<B>, Id>>> + Send>,
+	>,
 	client: Arc<Client>,
-	network: NetworkBridge<B, N, S>,
-	persistent_data: PersistentData<B>,
+	network: NetworkBridge<B, N, S, Id>,
+	persistent_data: PersistentData<B, Id>,
 	keystore: Option<KeystorePtr>,
-	voter_commands_rx: TracingUnboundedReceiver<VoterCommand<B::Hash, NumberFor<B>>>,
-	justification_sender: Option<GrandpaJustificationSender<B>>,
+	voter_commands_rx: TracingUnboundedReceiver<VoterCommand<B::Hash, NumberFor<B>, Id>>,
+	justification_sender: Option<GrandpaJustificationSender<B, Id>>,
 	telemetry: Option<TelemetryHandle>,
 	_phantom: PhantomData<BE>,
 }
 
-impl<B, BE, Client, Network, Syncing> ObserverWork<B, BE, Client, Network, Syncing>
+impl<B, BE, Client, Network, Syncing, Id> ObserverWork<B, BE, Client, Network, Syncing, Id>
 where
 	B: BlockT,
 	BE: Backend<B> + 'static,
 	Client: ClientForGrandpa<B, BE> + 'static,
 	Network: NetworkT<B>,
 	Syncing: SyncingT<B>,
+	Id: GrandpaAuthorityId,
 	NumberFor<B>: BlockNumberOps,
 {
 	fn new(
 		client: Arc<Client>,
-		network: NetworkBridge<B, Network, Syncing>,
-		persistent_data: PersistentData<B>,
+		network: NetworkBridge<B, Network, Syncing, Id>,
+		persistent_data: PersistentData<B, Id>,
 		keystore: Option<KeystorePtr>,
-		voter_commands_rx: TracingUnboundedReceiver<VoterCommand<B::Hash, NumberFor<B>>>,
-		justification_sender: Option<GrandpaJustificationSender<B>>,
+		voter_commands_rx: TracingUnboundedReceiver<VoterCommand<B::Hash, NumberFor<B>, Id>>,
+		justification_sender: Option<GrandpaJustificationSender<B, Id>>,
 		telemetry: Option<TelemetryHandle>,
 	) -> Self {
 		let mut work = ObserverWork {
@@ -318,7 +334,7 @@ where
 
 	fn handle_voter_command(
 		&mut self,
-		command: VoterCommand<B::Hash, NumberFor<B>>,
+		command: VoterCommand<B::Hash, NumberFor<B>, Id>,
 	) -> Result<(), Error> {
 		// the observer doesn't use the voter set state, but we need to
 		// update it on-disk in case we restart as validator in the future.
@@ -354,13 +370,14 @@ where
 	}
 }
 
-impl<B, BE, C, N, S> Future for ObserverWork<B, BE, C, N, S>
+impl<B, BE, C, N, S, Id> Future for ObserverWork<B, BE, C, N, S, Id>
 where
 	B: BlockT,
 	BE: Backend<B> + Unpin + 'static,
 	C: ClientForGrandpa<B, BE> + 'static,
 	N: NetworkT<B>,
 	S: SyncingT<B>,
+	Id: GrandpaAuthorityId,
 	NumberFor<B>: BlockNumberOps,
 {
 	type Output = Result<(), Error>;

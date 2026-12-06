@@ -22,6 +22,7 @@ use futures::{future::FutureExt as _, prelude::*, ready, stream::Stream};
 use futures_timer::Delay;
 use log::debug;
 use std::{
+	marker::PhantomData,
 	pin::Pin,
 	task::{Context, Poll},
 	time::Duration,
@@ -29,6 +30,7 @@ use std::{
 
 use sc_network_types::PeerId;
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 use sp_runtime::traits::{Block as BlockT, NumberFor};
 
 use super::gossip::{GossipMessage, NeighborPacket};
@@ -57,16 +59,17 @@ impl<B: BlockT> NeighborPacketSender<B> {
 /// components within `finality-grandpa` and forwards those packets to the underlying
 /// `NetworkEngine` through the `NetworkBridge` that it is being polled by (see `Stream`
 /// implementation). Periodically it sends out the last packet in cases where no new ones arrive.
-pub(super) struct NeighborPacketWorker<B: BlockT> {
+pub(super) struct NeighborPacketWorker<B: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	last: Option<(Vec<PeerId>, NeighborPacket<NumberFor<B>>)>,
 	rebroadcast_period: Duration,
 	delay: Delay,
 	rx: TracingUnboundedReceiver<(Vec<PeerId>, NeighborPacket<NumberFor<B>>)>,
+	_phantom: PhantomData<Id>,
 }
 
-impl<B: BlockT> Unpin for NeighborPacketWorker<B> {}
+impl<B: BlockT, Id: GrandpaAuthorityId> Unpin for NeighborPacketWorker<B, Id> {}
 
-impl<B: BlockT> NeighborPacketWorker<B> {
+impl<B: BlockT, Id: GrandpaAuthorityId> NeighborPacketWorker<B, Id> {
 	pub(super) fn new(rebroadcast_period: Duration) -> (Self, NeighborPacketSender<B>) {
 		let (tx, rx) = tracing_unbounded::<(Vec<PeerId>, NeighborPacket<NumberFor<B>>)>(
 			"mpsc_grandpa_neighbor_packet_worker",
@@ -75,14 +78,20 @@ impl<B: BlockT> NeighborPacketWorker<B> {
 		let delay = Delay::new(rebroadcast_period);
 
 		(
-			NeighborPacketWorker { last: None, rebroadcast_period, delay, rx },
+			NeighborPacketWorker {
+				last: None,
+				rebroadcast_period,
+				delay,
+				rx,
+				_phantom: PhantomData,
+			},
 			NeighborPacketSender(tx),
 		)
 	}
 }
 
-impl<B: BlockT> Stream for NeighborPacketWorker<B> {
-	type Item = (Vec<PeerId>, GossipMessage<B>);
+impl<B: BlockT, Id: GrandpaAuthorityId> Stream for NeighborPacketWorker<B, Id> {
+	type Item = (Vec<PeerId>, GossipMessage<B, Id>);
 
 	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
 		let this = &mut *self;
@@ -92,7 +101,7 @@ impl<B: BlockT> Stream for NeighborPacketWorker<B> {
 				this.delay.reset(this.rebroadcast_period);
 				this.last = Some((to.clone(), packet.clone()));
 
-				return Poll::Ready(Some((to, GossipMessage::<B>::from(packet))))
+				return Poll::Ready(Some((to, GossipMessage::<B, Id>::from(packet))))
 			},
 			// Don't return yet, maybe the timer fired.
 			Poll::Pending => {},
@@ -111,7 +120,7 @@ impl<B: BlockT> Stream for NeighborPacketWorker<B> {
 		while this.delay.poll_unpin(cx).is_ready() {}
 
 		if let Some((ref to, ref packet)) = this.last {
-			return Poll::Ready(Some((to.clone(), GossipMessage::<B>::from(packet.clone()))))
+			return Poll::Ready(Some((to.clone(), GossipMessage::<B, Id>::from(packet.clone()))))
 		}
 
 		Poll::Pending

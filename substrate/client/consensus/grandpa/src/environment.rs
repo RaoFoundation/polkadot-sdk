@@ -44,7 +44,7 @@ use sp_api::ApiExt;
 use sp_blockchain::HeaderMetadata;
 use sp_consensus::SelectChain as SelectChainT;
 use sp_consensus_grandpa::{
-	AuthorityId, AuthoritySignature, Equivocation, EquivocationProof, GrandpaApi, RoundNumber,
+	AuthorityId, Equivocation, EquivocationProof, GrandpaApi, GrandpaAuthorityId, RoundNumber,
 	SetId, GRANDPA_ENGINE_ID,
 };
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero};
@@ -61,17 +61,17 @@ use crate::{
 	PrimaryPropose, SignedMessage, VoterCommand, LOG_TARGET,
 };
 
-type HistoricalVotes<Block> = finality_grandpa::HistoricalVotes<
+type HistoricalVotes<Block, Id = AuthorityId> = finality_grandpa::HistoricalVotes<
 	<Block as BlockT>::Hash,
 	NumberFor<Block>,
-	AuthoritySignature,
-	AuthorityId,
+	<Id as GrandpaAuthorityId>::GrandpaSignature,
+	Id,
 >;
 
 /// Data about a completed round. The set of votes that is stored must be
 /// minimal, i.e. at most one equivocation is stored per voter.
 #[derive(Debug, Clone, Decode, Encode, PartialEq)]
-pub struct CompletedRound<Block: BlockT> {
+pub struct CompletedRound<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The round number.
 	pub number: RoundNumber,
 	/// The round state (prevote ghost, estimate, finalized, etc.)
@@ -79,17 +79,34 @@ pub struct CompletedRound<Block: BlockT> {
 	/// The target block base used for voting in the round.
 	pub base: (Block::Hash, NumberFor<Block>),
 	/// All the votes observed in the round.
-	pub votes: Vec<SignedMessage<Block::Header>>,
+	pub votes: Vec<SignedMessage<Block::Header, Id::GrandpaSignature, Id>>,
+}
+
+impl<Block: BlockT, Id: GrandpaAuthorityId> CompletedRound<Block, Id> {
+	pub(crate) fn from_legacy(legacy: CompletedRound<Block, AuthorityId>) -> Option<Self> {
+		let votes = legacy
+			.votes
+			.into_iter()
+			.map(|vote| {
+				Some(finality_grandpa::SignedMessage {
+					message: vote.message,
+					signature: Id::from_legacy_ed25519_sig(vote.signature)?,
+					id: Id::from_legacy_ed25519(vote.id)?,
+				})
+			})
+			.collect::<Option<Vec<_>>>()?;
+		Some(Self { number: legacy.number, state: legacy.state, base: legacy.base, votes })
+	}
 }
 
 // Data about last completed rounds within a single voter set. Stores
 // NUM_LAST_COMPLETED_ROUNDS and always contains data about at least one round
 // (genesis).
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompletedRounds<Block: BlockT> {
-	rounds: Vec<CompletedRound<Block>>,
+pub struct CompletedRounds<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
+	rounds: Vec<CompletedRound<Block, Id>>,
 	set_id: SetId,
-	voters: Vec<AuthorityId>,
+	voters: Vec<Id>,
 }
 
 // NOTE: the current strategy for persisting completed rounds is very naive
@@ -97,29 +114,43 @@ pub struct CompletedRounds<Block: BlockT> {
 // therefore this value should be kept small for now.
 const NUM_LAST_COMPLETED_ROUNDS: usize = 2;
 
-impl<Block: BlockT> Encode for CompletedRounds<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> Encode for CompletedRounds<Block, Id> {
 	fn encode(&self) -> Vec<u8> {
 		let v = Vec::from_iter(&self.rounds);
 		(&v, &self.set_id, &self.voters).encode()
 	}
 }
 
-impl<Block: BlockT> codec::EncodeLike for CompletedRounds<Block> {}
+impl<Block: BlockT, Id: GrandpaAuthorityId> codec::EncodeLike for CompletedRounds<Block, Id> {}
 
-impl<Block: BlockT> Decode for CompletedRounds<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> Decode for CompletedRounds<Block, Id> {
 	fn decode<I: codec::Input>(value: &mut I) -> Result<Self, codec::Error> {
-		<(Vec<CompletedRound<Block>>, SetId, Vec<AuthorityId>)>::decode(value)
+		<(Vec<CompletedRound<Block, Id>>, SetId, Vec<Id>)>::decode(value)
 			.map(|(rounds, set_id, voters)| CompletedRounds { rounds, set_id, voters })
 	}
 }
 
-impl<Block: BlockT> CompletedRounds<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> CompletedRounds<Block, Id> {
+	pub(crate) fn from_legacy(legacy: CompletedRounds<Block, AuthorityId>) -> Option<Self> {
+		let rounds = legacy
+			.rounds
+			.into_iter()
+			.map(CompletedRound::from_legacy)
+			.collect::<Option<Vec<_>>>()?;
+		let voters = legacy
+			.voters
+			.into_iter()
+			.map(Id::from_legacy_ed25519)
+			.collect::<Option<Vec<_>>>()?;
+		Some(Self { rounds, set_id: legacy.set_id, voters })
+	}
+
 	/// Create a new completed rounds tracker with NUM_LAST_COMPLETED_ROUNDS capacity.
 	pub(crate) fn new(
-		genesis: CompletedRound<Block>,
+		genesis: CompletedRound<Block, Id>,
 		set_id: SetId,
-		voters: &AuthoritySet<Block::Hash, NumberFor<Block>>,
-	) -> CompletedRounds<Block> {
+		voters: &AuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+	) -> CompletedRounds<Block, Id> {
 		let mut rounds = Vec::with_capacity(NUM_LAST_COMPLETED_ROUNDS);
 		rounds.push(genesis);
 
@@ -128,17 +159,17 @@ impl<Block: BlockT> CompletedRounds<Block> {
 	}
 
 	/// Get the set-id and voter set of the completed rounds.
-	pub fn set_info(&self) -> (SetId, &[AuthorityId]) {
+	pub fn set_info(&self) -> (SetId, &[Id]) {
 		(self.set_id, &self.voters[..])
 	}
 
 	/// Iterate over all completed rounds.
-	pub fn iter(&self) -> impl Iterator<Item = &CompletedRound<Block>> {
+	pub fn iter(&self) -> impl Iterator<Item = &CompletedRound<Block, Id>> {
 		self.rounds.iter().rev()
 	}
 
 	/// Returns the last (latest) completed round.
-	pub fn last(&self) -> &CompletedRound<Block> {
+	pub fn last(&self) -> &CompletedRound<Block, Id> {
 		self.rounds
 			.first()
 			.expect("inner is never empty; always contains at least genesis; qed")
@@ -146,7 +177,7 @@ impl<Block: BlockT> CompletedRounds<Block> {
 
 	/// Push a new completed round, oldest round is evicted if number of rounds
 	/// is higher than `NUM_LAST_COMPLETED_ROUNDS`.
-	pub fn push(&mut self, completed_round: CompletedRound<Block>) {
+	pub fn push(&mut self, completed_round: CompletedRound<Block, Id>) {
 		use std::cmp::Reverse;
 
 		match self
@@ -166,7 +197,8 @@ impl<Block: BlockT> CompletedRounds<Block> {
 
 /// A map with voter status information for currently live rounds,
 /// which votes have we cast and what are they.
-pub type CurrentRounds<Block> = BTreeMap<RoundNumber, HasVoted<<Block as BlockT>::Header>>;
+pub type CurrentRounds<Block, Id = AuthorityId> =
+	BTreeMap<RoundNumber, HasVoted<<Block as BlockT>::Header, Id>>;
 
 /// The state of the current voter set, whether it is currently active or not
 /// and information related to the previously completed rounds. Current round
@@ -174,30 +206,47 @@ pub type CurrentRounds<Block> = BTreeMap<RoundNumber, HasVoted<<Block as BlockT>
 /// previous votes for a given round if appropriate (same round and same local
 /// key).
 #[derive(Debug, Decode, Encode, PartialEq)]
-pub enum VoterSetState<Block: BlockT> {
+pub enum VoterSetState<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The voter is live, i.e. participating in rounds.
 	Live {
 		/// The previously completed rounds.
-		completed_rounds: CompletedRounds<Block>,
+		completed_rounds: CompletedRounds<Block, Id>,
 		/// Voter status for the currently live rounds.
-		current_rounds: CurrentRounds<Block>,
+		current_rounds: CurrentRounds<Block, Id>,
 	},
 	/// The voter is paused, i.e. not casting or importing any votes.
 	Paused {
 		/// The previously completed rounds.
-		completed_rounds: CompletedRounds<Block>,
+		completed_rounds: CompletedRounds<Block, Id>,
 	},
 }
 
-impl<Block: BlockT> VoterSetState<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> VoterSetState<Block, Id> {
+	pub(crate) fn from_legacy(legacy: VoterSetState<Block, AuthorityId>) -> Option<Self> {
+		match legacy {
+			VoterSetState::Live { completed_rounds, current_rounds } => {
+				let completed_rounds = CompletedRounds::from_legacy(completed_rounds)?;
+				let current_rounds = current_rounds
+					.into_iter()
+					.map(|(round, has_voted)| Some((round, HasVoted::from_legacy(has_voted)?)))
+					.collect::<Option<BTreeMap<_, _>>>()?;
+				Some(VoterSetState::Live { completed_rounds, current_rounds })
+			},
+			VoterSetState::Paused { completed_rounds } => {
+				let completed_rounds = CompletedRounds::from_legacy(completed_rounds)?;
+				Some(VoterSetState::Paused { completed_rounds })
+			},
+		}
+	}
+
 	/// Create a new live VoterSetState with round 0 as a completed round using
 	/// the given genesis state and the given authorities. Round 1 is added as a
 	/// current round (with state `HasVoted::No`).
 	pub(crate) fn live(
 		set_id: SetId,
-		authority_set: &AuthoritySet<Block::Hash, NumberFor<Block>>,
+		authority_set: &AuthoritySet<Block::Hash, NumberFor<Block>, Id>,
 		genesis_state: (Block::Hash, NumberFor<Block>),
-	) -> VoterSetState<Block> {
+	) -> VoterSetState<Block, Id> {
 		let state = RoundState::genesis((genesis_state.0, genesis_state.1));
 		let completed_rounds = CompletedRounds::new(
 			CompletedRound {
@@ -210,14 +259,14 @@ impl<Block: BlockT> VoterSetState<Block> {
 			authority_set,
 		);
 
-		let mut current_rounds = CurrentRounds::<Block>::new();
+		let mut current_rounds = CurrentRounds::<Block, Id>::new();
 		current_rounds.insert(1, HasVoted::No);
 
 		VoterSetState::Live { completed_rounds, current_rounds }
 	}
 
 	/// Returns the last completed rounds.
-	pub(crate) fn completed_rounds(&self) -> CompletedRounds<Block> {
+	pub(crate) fn completed_rounds(&self) -> CompletedRounds<Block, Id> {
 		match self {
 			VoterSetState::Live { completed_rounds, .. } => completed_rounds.clone(),
 			VoterSetState::Paused { completed_rounds } => completed_rounds.clone(),
@@ -225,7 +274,7 @@ impl<Block: BlockT> VoterSetState<Block> {
 	}
 
 	/// Returns the last completed round.
-	pub(crate) fn last_completed_round(&self) -> CompletedRound<Block> {
+	pub(crate) fn last_completed_round(&self) -> CompletedRound<Block, Id> {
 		match self {
 			VoterSetState::Live { completed_rounds, .. } => completed_rounds.last().clone(),
 			VoterSetState::Paused { completed_rounds } => completed_rounds.last().clone(),
@@ -252,7 +301,7 @@ impl<Block: BlockT> VoterSetState<Block> {
 	pub fn with_current_round(
 		&self,
 		round: RoundNumber,
-	) -> Result<(&CompletedRounds<Block>, &CurrentRounds<Block>), Error> {
+	) -> Result<(&CompletedRounds<Block, Id>, &CurrentRounds<Block, Id>), Error> {
 		if let VoterSetState::Live { completed_rounds, current_rounds } = self {
 			if current_rounds.contains_key(&round) {
 				Ok((completed_rounds, current_rounds))
@@ -269,11 +318,20 @@ impl<Block: BlockT> VoterSetState<Block> {
 
 /// Whether we've voted already during a prior run of the program.
 #[derive(Clone, Debug, Decode, Encode, PartialEq)]
-pub enum HasVoted<Header: HeaderT> {
+pub enum HasVoted<Header: HeaderT, Id = AuthorityId> {
 	/// Has not voted already in this round.
 	No,
 	/// Has voted in this round.
-	Yes(AuthorityId, Vote<Header>),
+	Yes(Id, Vote<Header>),
+}
+
+impl<Header: HeaderT, Id: GrandpaAuthorityId> HasVoted<Header, Id> {
+	pub(crate) fn from_legacy(legacy: HasVoted<Header, AuthorityId>) -> Option<Self> {
+		match legacy {
+			HasVoted::No => Some(HasVoted::No),
+			HasVoted::Yes(id, vote) => Some(HasVoted::Yes(Id::from_legacy_ed25519(id)?, vote)),
+		}
+	}
 }
 
 /// The votes cast by this voter already during a prior run of the program.
@@ -287,7 +345,7 @@ pub enum Vote<Header: HeaderT> {
 	Precommit(Option<PrimaryPropose<Header>>, Prevote<Header>, Precommit<Header>),
 }
 
-impl<Header: HeaderT> HasVoted<Header> {
+impl<Header: HeaderT, Id> HasVoted<Header, Id> {
 	/// Returns the proposal we should vote with (if any.)
 	pub fn propose(&self) -> Option<&PrimaryPropose<Header>> {
 		match self {
@@ -333,23 +391,25 @@ impl<Header: HeaderT> HasVoted<Header> {
 
 /// A voter set state meant to be shared safely across multiple owners.
 #[derive(Clone)]
-pub struct SharedVoterSetState<Block: BlockT> {
+pub struct SharedVoterSetState<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The inner shared `VoterSetState`.
-	inner: Arc<RwLock<VoterSetState<Block>>>,
+	inner: Arc<RwLock<VoterSetState<Block, Id>>>,
 	/// A tracker for the rounds that we are actively participating on (i.e. voting)
 	/// and the authority id under which we are doing it.
-	voting: Arc<RwLock<HashMap<RoundNumber, AuthorityId>>>,
+	voting: Arc<RwLock<HashMap<RoundNumber, Id>>>,
 }
 
-impl<Block: BlockT> From<VoterSetState<Block>> for SharedVoterSetState<Block> {
-	fn from(set_state: VoterSetState<Block>) -> Self {
+impl<Block: BlockT, Id: GrandpaAuthorityId> From<VoterSetState<Block, Id>>
+	for SharedVoterSetState<Block, Id>
+{
+	fn from(set_state: VoterSetState<Block, Id>) -> Self {
 		SharedVoterSetState::new(set_state)
 	}
 }
 
-impl<Block: BlockT> SharedVoterSetState<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> SharedVoterSetState<Block, Id> {
 	/// Create a new shared voter set tracker with the given state.
-	pub(crate) fn new(state: VoterSetState<Block>) -> Self {
+	pub(crate) fn new(state: VoterSetState<Block, Id>) -> Self {
 		SharedVoterSetState {
 			inner: Arc::new(RwLock::new(state)),
 			voting: Arc::new(RwLock::new(HashMap::new())),
@@ -357,17 +417,17 @@ impl<Block: BlockT> SharedVoterSetState<Block> {
 	}
 
 	/// Read the inner voter set state.
-	pub(crate) fn read(&self) -> parking_lot::RwLockReadGuard<VoterSetState<Block>> {
+	pub(crate) fn read(&self) -> parking_lot::RwLockReadGuard<VoterSetState<Block, Id>> {
 		self.inner.read()
 	}
 
 	/// Get the authority id that we are using to vote on the given round, if any.
-	pub(crate) fn voting_on(&self, round: RoundNumber) -> Option<AuthorityId> {
+	pub(crate) fn voting_on(&self, round: RoundNumber) -> Option<Id> {
 		self.voting.read().get(&round).cloned()
 	}
 
 	/// Note that we started voting on the give round with the given authority id.
-	pub(crate) fn started_voting_on(&self, round: RoundNumber, local_id: AuthorityId) {
+	pub(crate) fn started_voting_on(&self, round: RoundNumber, local_id: Id) {
 		self.voting.write().insert(round, local_id);
 	}
 
@@ -379,7 +439,7 @@ impl<Block: BlockT> SharedVoterSetState<Block> {
 	}
 
 	/// Return vote status information for the current round.
-	pub(crate) fn has_voted(&self, round: RoundNumber) -> HasVoted<Block::Header> {
+	pub(crate) fn has_voted(&self, round: RoundNumber) -> HasVoted<Block::Header, Id> {
 		match &*self.inner.read() {
 			VoterSetState::Live { current_rounds, .. } => current_rounds
 				.get(&round)
@@ -395,7 +455,7 @@ impl<Block: BlockT> SharedVoterSetState<Block> {
 	// NOTE: not exposed outside of this module intentionally.
 	fn with<F, R>(&self, f: F) -> R
 	where
-		F: FnOnce(&mut VoterSetState<Block>) -> R,
+		F: FnOnce(&mut VoterSetState<Block, Id>) -> R,
 	{
 		f(&mut *self.inner.write())
 	}
@@ -445,32 +505,33 @@ pub(crate) struct Environment<
 	S: SyncingT<Block>,
 	SC,
 	VR,
+	Id: GrandpaAuthorityId = AuthorityId,
 > {
 	pub(crate) client: Arc<C>,
 	pub(crate) select_chain: SC,
-	pub(crate) voters: Arc<VoterSet<AuthorityId>>,
+	pub(crate) voters: Arc<VoterSet<Id>>,
 	pub(crate) config: Config,
-	pub(crate) authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-	pub(crate) network: crate::communication::NetworkBridge<Block, N, S>,
+	pub(crate) authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+	pub(crate) network: crate::communication::NetworkBridge<Block, N, S, Id>,
 	pub(crate) set_id: SetId,
-	pub(crate) voter_set_state: SharedVoterSetState<Block>,
+	pub(crate) voter_set_state: SharedVoterSetState<Block, Id>,
 	pub(crate) voting_rule: VR,
 	pub(crate) metrics: Option<Metrics>,
-	pub(crate) justification_sender: Option<GrandpaJustificationSender<Block>>,
+	pub(crate) justification_sender: Option<GrandpaJustificationSender<Block, Id>>,
 	pub(crate) telemetry: Option<TelemetryHandle>,
 	pub(crate) offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
 	pub(crate) _phantom: PhantomData<Backend>,
 }
 
-impl<BE, Block: BlockT, C, N: NetworkT<Block>, S: SyncingT<Block>, SC, VR>
-	Environment<BE, Block, C, N, S, SC, VR>
+impl<BE, Block: BlockT, C, N: NetworkT<Block>, S: SyncingT<Block>, SC, VR, Id: GrandpaAuthorityId>
+	Environment<BE, Block, C, N, S, SC, VR, Id>
 {
 	/// Updates the voter set state using the given closure. The write lock is
 	/// held during evaluation of the closure and the environment's voter set
 	/// state is set to its result if successful.
 	pub(crate) fn update_voter_set_state<F>(&self, f: F) -> Result<(), Error>
 	where
-		F: FnOnce(&VoterSetState<Block>) -> Result<Option<VoterSetState<Block>>, Error>,
+		F: FnOnce(&VoterSetState<Block, Id>) -> Result<Option<VoterSetState<Block, Id>>, Error>,
 	{
 		self.voter_set_state.with(|voter_set_state| {
 			if let Some(set_state) = f(voter_set_state)? {
@@ -494,15 +555,16 @@ impl<BE, Block: BlockT, C, N: NetworkT<Block>, S: SyncingT<Block>, SC, VR>
 	}
 }
 
-impl<BE, Block, C, N, S, SC, VR> Environment<BE, Block, C, N, S, SC, VR>
+impl<BE, Block, C, N, S, SC, VR, Id> Environment<BE, Block, C, N, S, SC, VR, Id>
 where
 	Block: BlockT,
 	BE: BackendT<Block>,
 	C: ClientForGrandpa<Block, BE>,
-	C::Api: GrandpaApi<Block>,
+	C::Api: GrandpaApi<Block, Id>,
 	N: NetworkT<Block>,
 	S: SyncingT<Block>,
 	SC: SelectChainT<Block>,
+	Id: GrandpaAuthorityId,
 {
 	/// Report the given equivocation to the GRANDPA runtime module. This method
 	/// generates a session membership proof of the offender and then submits an
@@ -511,7 +573,7 @@ where
 	/// isn't necessarily the best block if there are pending authority set changes.
 	pub(crate) fn report_equivocation(
 		&self,
-		equivocation: Equivocation<Block::Hash, NumberFor<Block>>,
+		equivocation: Equivocation<Block::Hash, NumberFor<Block>, Id::GrandpaSignature, Id>,
 	) -> Result<(), Error> {
 		if let Some(local_id) = self.voter_set_state.voting_on(equivocation.round_number()) {
 			if *equivocation.offender() == local_id {
@@ -603,8 +665,8 @@ where
 	}
 }
 
-impl<BE, Block, C, N, S, SC, VR> finality_grandpa::Chain<Block::Hash, NumberFor<Block>>
-	for Environment<BE, Block, C, N, S, SC, VR>
+impl<BE, Block, C, N, S, SC, VR, Id> finality_grandpa::Chain<Block::Hash, NumberFor<Block>>
+	for Environment<BE, Block, C, N, S, SC, VR, Id>
 where
 	Block: BlockT,
 	BE: BackendT<Block>,
@@ -613,6 +675,7 @@ where
 	S: SyncingT<Block>,
 	SC: SelectChainT<Block>,
 	VR: VotingRuleT<Block, C>,
+	Id: GrandpaAuthorityId,
 	NumberFor<Block>: BlockNumberOps,
 {
 	fn ancestry(
@@ -662,17 +725,18 @@ where
 	Ok(tree_route.retracted().iter().skip(1).map(|e| e.hash).collect())
 }
 
-impl<B, Block, C, N, S, SC, VR> voter::Environment<Block::Hash, NumberFor<Block>>
-	for Environment<B, Block, C, N, S, SC, VR>
+impl<B, Block, C, N, S, SC, VR, Id> voter::Environment<Block::Hash, NumberFor<Block>>
+	for Environment<B, Block, C, N, S, SC, VR, Id>
 where
 	Block: BlockT,
 	B: BackendT<Block>,
 	C: ClientForGrandpa<Block, B> + 'static,
-	C::Api: GrandpaApi<Block>,
+	C::Api: GrandpaApi<Block, Id>,
 	N: NetworkT<Block>,
 	S: SyncingT<Block>,
 	SC: SelectChainT<Block> + 'static,
 	VR: VotingRuleT<Block, C> + Clone + 'static,
+	Id: GrandpaAuthorityId,
 	NumberFor<Block>: BlockNumberOps,
 {
 	type Timer = Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send>>;
@@ -683,8 +747,8 @@ where
 		>,
 	>;
 
-	type Id = AuthorityId;
-	type Signature = AuthoritySignature;
+	type Id = Id;
+	type Signature = Id::GrandpaSignature;
 
 	// regular round message streams
 	type In = Pin<
@@ -711,7 +775,7 @@ where
 		>,
 	>;
 
-	type Error = CommandOrError<Block::Hash, NumberFor<Block>>;
+	type Error = CommandOrError<Block::Hash, NumberFor<Block>, Id>;
 
 	fn best_chain_containing(&self, block: Block::Hash) -> Self::BestChain {
 		let client = self.client.clone();
@@ -836,7 +900,7 @@ where
 
 			*current_round = HasVoted::Yes(local_id, Vote::Propose(propose));
 
-			let set_state = VoterSetState::<Block>::Live {
+			let set_state = VoterSetState::<Block, Id>::Live {
 				completed_rounds: completed_rounds.clone(),
 				current_rounds,
 			};
@@ -899,7 +963,7 @@ where
 
 			*current_round = HasVoted::Yes(local_id, Vote::Prevote(propose.cloned(), prevote));
 
-			let set_state = VoterSetState::<Block>::Live {
+			let set_state = VoterSetState::<Block, Id>::Live {
 				completed_rounds: completed_rounds.clone(),
 				current_rounds,
 			};
@@ -972,7 +1036,7 @@ where
 				Vote::Precommit(propose.cloned(), prevote.clone(), precommit),
 			);
 
-			let set_state = VoterSetState::<Block>::Live {
+			let set_state = VoterSetState::<Block, Id>::Live {
 				completed_rounds: completed_rounds.clone(),
 				current_rounds,
 			};
@@ -990,7 +1054,7 @@ where
 		round: RoundNumber,
 		state: RoundState<Block::Hash, NumberFor<Block>>,
 		base: (Block::Hash, NumberFor<Block>),
-		historical_votes: &HistoricalVotes<Block>,
+		historical_votes: &HistoricalVotes<Block, Id>,
 	) -> Result<(), Self::Error> {
 		debug!(
 			target: LOG_TARGET,
@@ -1034,7 +1098,7 @@ where
 			// started in increasing order, still it's better to play it safe.
 			current_rounds.entry(round + 1).or_insert(HasVoted::No);
 
-			let set_state = VoterSetState::<Block>::Live { completed_rounds, current_rounds };
+			let set_state = VoterSetState::<Block, Id>::Live { completed_rounds, current_rounds };
 
 			crate::aux_schema::write_voter_set_state(&*self.client, &set_state)?;
 
@@ -1052,7 +1116,7 @@ where
 		round: RoundNumber,
 		state: RoundState<Block::Hash, NumberFor<Block>>,
 		_base: (Block::Hash, NumberFor<Block>),
-		historical_votes: &HistoricalVotes<Block>,
+		historical_votes: &HistoricalVotes<Block, Id>,
 	) -> Result<(), Self::Error> {
 		debug!(
 			target: LOG_TARGET,
@@ -1099,7 +1163,7 @@ where
 			let mut current_rounds = current_rounds.clone();
 			current_rounds.remove(&round);
 
-			let set_state = VoterSetState::<Block>::Live { completed_rounds, current_rounds };
+			let set_state = VoterSetState::<Block, Id>::Live { completed_rounds, current_rounds };
 
 			if let Some(concluded_round) = concluded_round {
 				crate::aux_schema::write_concluded_round_and_voter_set_state(
@@ -1125,7 +1189,7 @@ where
 		hash: Block::Hash,
 		number: NumberFor<Block>,
 		round: RoundNumber,
-		commit: Commit<Block::Header>,
+		commit: Commit<Block::Header, Id::GrandpaSignature, Id>,
 	) -> Result<(), Self::Error> {
 		finalize_block(
 			self.client.clone(),
@@ -1186,27 +1250,34 @@ where
 	}
 }
 
-pub(crate) enum JustificationOrCommit<Block: BlockT> {
-	Justification(GrandpaJustification<Block>),
-	Commit((RoundNumber, Commit<Block::Header>)),
+pub(crate) enum JustificationOrCommit<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
+	Justification(GrandpaJustification<Block, Id>),
+	Commit((RoundNumber, Commit<Block::Header, Id::GrandpaSignature, Id>)),
 }
 
-impl<Block: BlockT> From<(RoundNumber, Commit<Block::Header>)> for JustificationOrCommit<Block> {
-	fn from(commit: (RoundNumber, Commit<Block::Header>)) -> JustificationOrCommit<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId>
+	From<(RoundNumber, Commit<Block::Header, Id::GrandpaSignature, Id>)>
+	for JustificationOrCommit<Block, Id>
+{
+	fn from(
+		commit: (RoundNumber, Commit<Block::Header, Id::GrandpaSignature, Id>),
+	) -> JustificationOrCommit<Block, Id> {
 		JustificationOrCommit::Commit(commit)
 	}
 }
 
-impl<Block: BlockT> From<GrandpaJustification<Block>> for JustificationOrCommit<Block> {
-	fn from(justification: GrandpaJustification<Block>) -> JustificationOrCommit<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> From<GrandpaJustification<Block, Id>>
+	for JustificationOrCommit<Block, Id>
+{
+	fn from(justification: GrandpaJustification<Block, Id>) -> JustificationOrCommit<Block, Id> {
 		JustificationOrCommit::Justification(justification)
 	}
 }
 
-async fn best_chain_containing<Block, Backend, Client, SelectChain, VotingRule>(
+async fn best_chain_containing<Block, Backend, Client, SelectChain, VotingRule, Id>(
 	block: Block::Hash,
 	client: Arc<Client>,
-	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
+	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
 	select_chain: SelectChain,
 	voting_rule: VotingRule,
 ) -> Result<Option<(Block::Hash, NumberFor<Block>)>, Error>
@@ -1216,6 +1287,7 @@ where
 	Client: ClientForGrandpa<Block, Backend>,
 	SelectChain: SelectChainT<Block> + 'static,
 	VotingRule: VotingRuleT<Block, Client>,
+	Id: GrandpaAuthorityId,
 {
 	let base_header = match client.header(block)? {
 		Some(h) => h,
@@ -1385,21 +1457,22 @@ where
 /// authority set change is enacted then a justification is created (if not
 /// given) and stored with the block when finalizing it.
 /// This method assumes that the block being finalized has already been imported.
-pub(crate) fn finalize_block<BE, Block, Client>(
+pub(crate) fn finalize_block<BE, Block, Client, Id>(
 	client: Arc<Client>,
-	authority_set: &SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
+	authority_set: &SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
 	justification_generation_period: Option<u32>,
 	hash: Block::Hash,
 	number: NumberFor<Block>,
-	justification_or_commit: JustificationOrCommit<Block>,
+	justification_or_commit: JustificationOrCommit<Block, Id>,
 	initial_sync: bool,
-	justification_sender: Option<&GrandpaJustificationSender<Block>>,
+	justification_sender: Option<&GrandpaJustificationSender<Block, Id>>,
 	telemetry: Option<TelemetryHandle>,
-) -> Result<(), CommandOrError<Block::Hash, NumberFor<Block>>>
+) -> Result<(), CommandOrError<Block::Hash, NumberFor<Block>, Id>>
 where
 	Block: BlockT,
 	BE: BackendT<Block>,
 	Client: ClientForGrandpa<Block, BE>,
+	Id: GrandpaAuthorityId,
 {
 	// NOTE: lock must be held through writing to DB to avoid race. this lock
 	//       also implicitly synchronizes the check for last finalized number
@@ -1436,9 +1509,9 @@ where
 			.map_err(|e| Error::Safety(e.to_string()))?;
 
 		// send a justification notification if a sender exists and in case of error log it.
-		fn notify_justification<Block: BlockT>(
-			justification_sender: Option<&GrandpaJustificationSender<Block>>,
-			justification: impl FnOnce() -> Result<GrandpaJustification<Block>, Error>,
+		fn notify_justification<Block: BlockT, Id: GrandpaAuthorityId>(
+			justification_sender: Option<&GrandpaJustificationSender<Block, Id>>,
+			justification: impl FnOnce() -> Result<GrandpaJustification<Block, Id>, Error>,
 		) {
 			if let Some(sender) = justification_sender {
 				if let Err(err) = sender.notify(justification) {
@@ -1477,7 +1550,7 @@ where
 		notify_justification(justification_sender, || Ok(justification.clone()));
 
 		let persisted_justification = if justification_required {
-			Some((GRANDPA_ENGINE_ID, justification.encode()))
+			Some((GRANDPA_ENGINE_ID, justification.encode_wire()))
 		} else {
 			None
 		};
@@ -1546,7 +1619,7 @@ where
 		};
 
 		if status.changed {
-			let write_result = crate::aux_schema::update_authority_set::<Block, _, _>(
+			let write_result = crate::aux_schema::update_authority_set::<Block, _, _, Id>(
 				&authority_set,
 				new_authorities.as_ref(),
 				|insert| apply_aux(import_op, insert, &[]),

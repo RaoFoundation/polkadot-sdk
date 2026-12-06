@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use codec::Decode;
+use codec::{Codec, Decode, DecodeAll};
 use log::debug;
 use parking_lot::Mutex;
 use std::{
@@ -25,7 +25,7 @@ use std::{
 	sync::Arc,
 };
 
-use sc_client_api::{backend::Backend, utils::is_descendent_of};
+use sc_client_api::{backend::Backend, utils::is_descendent_of, CallExecutor};
 use sc_consensus::{
 	shared_data::{SharedDataLocked, SharedDataLockedUpgradable},
 	BlockCheckParams, BlockImport, BlockImportParams, ImportResult, JustificationImport,
@@ -36,10 +36,12 @@ use sp_api::{Core, RuntimeApiInfo};
 use sp_blockchain::BlockStatus;
 use sp_consensus::{BlockOrigin, Error as ConsensusError, SelectChain};
 use sp_consensus_grandpa::{
-	AuthorityList, ConsensusLog, GrandpaApi, ScheduledChange, SetId, GRANDPA_ENGINE_ID,
+	AuthorityId, AuthorityList, ConsensusLog, GrandpaApi, GrandpaAuthorityId, ScheduledChange,
+	SetId, GRANDPA_ENGINE_ID,
 };
+use sp_core::traits::CallContext;
 use sp_runtime::{
-	generic::OpaqueDigestItemId,
+	generic::DigestItem,
 	traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero},
 	Justification,
 };
@@ -62,22 +64,28 @@ use crate::{
 ///
 /// When using GRANDPA, the block import worker should be using this block import
 /// object.
-pub struct GrandpaBlockImport<Backend, Block: BlockT, Client, SC> {
+pub struct GrandpaBlockImport<
+	Backend,
+	Block: BlockT,
+	Client,
+	SC,
+	Id: GrandpaAuthorityId = AuthorityId,
+> {
 	inner: Arc<Client>,
 	justification_import_period: u32,
 	select_chain: SC,
-	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-	send_voter_commands: TracingUnboundedSender<VoterCommand<Block::Hash, NumberFor<Block>>>,
+	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+	send_voter_commands: TracingUnboundedSender<VoterCommand<Block::Hash, NumberFor<Block>, Id>>,
 	authority_set_hard_forks:
-		Mutex<HashMap<Block::Hash, PendingChange<Block::Hash, NumberFor<Block>>>>,
-	justification_sender: GrandpaJustificationSender<Block>,
+		Mutex<HashMap<Block::Hash, PendingChange<Block::Hash, NumberFor<Block>, Id>>>,
+	justification_sender: GrandpaJustificationSender<Block, Id>,
 	telemetry: Option<TelemetryHandle>,
 	skip_block_justifications: Option<HashSet<Block::Hash>>,
 	_phantom: PhantomData<Backend>,
 }
 
-impl<Backend, Block: BlockT, Client, SC: Clone> Clone
-	for GrandpaBlockImport<Backend, Block, Client, SC>
+impl<Backend, Block: BlockT, Client, SC: Clone, Id: GrandpaAuthorityId> Clone
+	for GrandpaBlockImport<Backend, Block, Client, SC, Id>
 {
 	fn clone(&self) -> Self {
 		GrandpaBlockImport {
@@ -96,13 +104,14 @@ impl<Backend, Block: BlockT, Client, SC: Clone> Clone
 }
 
 #[async_trait::async_trait]
-impl<BE, Block: BlockT, Client, SC> JustificationImport<Block>
-	for GrandpaBlockImport<BE, Block, Client, SC>
+impl<BE, Block: BlockT, Client, SC, Id> JustificationImport<Block>
+	for GrandpaBlockImport<BE, Block, Client, SC, Id>
 where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
 	SC: SelectChain<Block>,
+	Id: GrandpaAuthorityId,
 {
 	type Error = ConsensusError;
 
@@ -159,13 +168,13 @@ where
 	}
 }
 
-enum AppliedChanges<H, N> {
+enum AppliedChanges<H, N, Id = AuthorityId> {
 	Standard(bool), // true if the change is ready to be applied (i.e. it's a root)
-	Forced(NewAuthoritySet<H, N>),
+	Forced(NewAuthoritySet<H, N, Id>),
 	None,
 }
 
-impl<H, N> AppliedChanges<H, N> {
+impl<H, N, Id> AppliedChanges<H, N, Id> {
 	fn needs_justification(&self) -> bool {
 		match *self {
 			AppliedChanges::Standard(_) => true,
@@ -174,27 +183,27 @@ impl<H, N> AppliedChanges<H, N> {
 	}
 }
 
-struct PendingSetChanges<Block: BlockT> {
+struct PendingSetChanges<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	just_in_case: Option<(
-		AuthoritySet<Block::Hash, NumberFor<Block>>,
-		SharedDataLockedUpgradable<AuthoritySet<Block::Hash, NumberFor<Block>>>,
+		AuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+		SharedDataLockedUpgradable<AuthoritySet<Block::Hash, NumberFor<Block>, Id>>,
 	)>,
-	applied_changes: AppliedChanges<Block::Hash, NumberFor<Block>>,
+	applied_changes: AppliedChanges<Block::Hash, NumberFor<Block>, Id>,
 	do_pause: bool,
 }
 
-impl<Block: BlockT> PendingSetChanges<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> PendingSetChanges<Block, Id> {
 	// revert the pending set change explicitly.
 	fn revert(self) {}
 
-	fn defuse(mut self) -> (AppliedChanges<Block::Hash, NumberFor<Block>>, bool) {
+	fn defuse(mut self) -> (AppliedChanges<Block::Hash, NumberFor<Block>, Id>, bool) {
 		self.just_in_case = None;
 		let applied_changes = std::mem::replace(&mut self.applied_changes, AppliedChanges::None);
 		(applied_changes, self.do_pause)
 	}
 }
 
-impl<Block: BlockT> Drop for PendingSetChanges<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> Drop for PendingSetChanges<Block, Id> {
 	fn drop(&mut self) {
 		if let Some((old_set, mut authorities)) = self.just_in_case.take() {
 			*authorities.upgrade() = old_set;
@@ -202,21 +211,67 @@ impl<Block: BlockT> Drop for PendingSetChanges<Block> {
 	}
 }
 
+fn decode_consensus_log_maybe_legacy<N: Codec, Id: GrandpaAuthorityId>(
+	data: &[u8],
+) -> Option<ConsensusLog<N, Id>> {
+	if let Ok(log) = ConsensusLog::<N, Id>::decode_all(&mut &data[..]) {
+		return Some(log)
+	}
+	if !Id::IS_LEGACY_ED25519 {
+		if let Ok(legacy) = ConsensusLog::<N, AuthorityId>::decode_all(&mut &data[..]) {
+			return match legacy {
+				ConsensusLog::ScheduledChange(change) => {
+					let next_authorities = change
+						.next_authorities
+						.into_iter()
+						.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+						.collect::<Option<AuthorityList<Id>>>()?;
+					Some(ConsensusLog::ScheduledChange(ScheduledChange {
+						next_authorities,
+						delay: change.delay,
+					}))
+				},
+				ConsensusLog::ForcedChange(median, change) => {
+					let next_authorities = change
+						.next_authorities
+						.into_iter()
+						.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+						.collect::<Option<AuthorityList<Id>>>()?;
+					Some(ConsensusLog::ForcedChange(
+						median,
+						ScheduledChange { next_authorities, delay: change.delay },
+					))
+				},
+				ConsensusLog::OnDisabled(idx) => Some(ConsensusLog::OnDisabled(idx)),
+				ConsensusLog::Pause(delay) => Some(ConsensusLog::Pause(delay)),
+				ConsensusLog::Resume(delay) => Some(ConsensusLog::Resume(delay)),
+			}
+		}
+	}
+	None
+}
+
 /// Checks the given header for a consensus digest signalling a **standard** scheduled change and
 /// extracts it.
 pub fn find_scheduled_change<B: BlockT>(
 	header: &B::Header,
 ) -> Option<ScheduledChange<NumberFor<B>>> {
-	let id = OpaqueDigestItemId::Consensus(&GRANDPA_ENGINE_ID);
+	find_scheduled_change_generic::<B, AuthorityId>(header)
+}
 
-	let filter_log = |log: ConsensusLog<NumberFor<B>>| match log {
-		ConsensusLog::ScheduledChange(change) => Some(change),
+/// Checks the given header for a consensus digest signalling a **standard** scheduled change and
+/// extracts it using a parameterized authority ID type (with legacy Ed25519 fallback).
+pub fn find_scheduled_change_generic<B: BlockT, Id: GrandpaAuthorityId>(
+	header: &B::Header,
+) -> Option<ScheduledChange<NumberFor<B>, Id>> {
+	header.digest().convert_first(|l| match l {
+		DigestItem::Consensus(engine_id, data) if *engine_id == GRANDPA_ENGINE_ID =>
+			match decode_consensus_log_maybe_legacy::<NumberFor<B>, Id>(data)? {
+				ConsensusLog::ScheduledChange(change) => Some(change),
+				_ => None,
+			},
 		_ => None,
-	};
-
-	// find the first consensus digest with the right ID which converts to
-	// the right kind of consensus log.
-	header.digest().convert_first(|l| l.try_to(id).and_then(filter_log))
+	})
 }
 
 /// Checks the given header for a consensus digest signalling a **forced** scheduled change and
@@ -224,25 +279,32 @@ pub fn find_scheduled_change<B: BlockT>(
 pub fn find_forced_change<B: BlockT>(
 	header: &B::Header,
 ) -> Option<(NumberFor<B>, ScheduledChange<NumberFor<B>>)> {
-	let id = OpaqueDigestItemId::Consensus(&GRANDPA_ENGINE_ID);
-
-	let filter_log = |log: ConsensusLog<NumberFor<B>>| match log {
-		ConsensusLog::ForcedChange(delay, change) => Some((delay, change)),
-		_ => None,
-	};
-
-	// find the first consensus digest with the right ID which converts to
-	// the right kind of consensus log.
-	header.digest().convert_first(|l| l.try_to(id).and_then(filter_log))
+	find_forced_change_generic::<B, AuthorityId>(header)
 }
 
-impl<BE, Block: BlockT, Client, SC> GrandpaBlockImport<BE, Block, Client, SC>
+/// Checks the given header for a consensus digest signalling a **forced** scheduled change and
+/// extracts it using a parameterized authority ID type (with legacy Ed25519 fallback).
+pub fn find_forced_change_generic<B: BlockT, Id: GrandpaAuthorityId>(
+	header: &B::Header,
+) -> Option<(NumberFor<B>, ScheduledChange<NumberFor<B>, Id>)> {
+	header.digest().convert_first(|l| match l {
+		DigestItem::Consensus(engine_id, data) if *engine_id == GRANDPA_ENGINE_ID =>
+			match decode_consensus_log_maybe_legacy::<NumberFor<B>, Id>(data)? {
+				ConsensusLog::ForcedChange(delay, change) => Some((delay, change)),
+				_ => None,
+			},
+		_ => None,
+	})
+}
+
+impl<BE, Block: BlockT, Client, SC, Id> GrandpaBlockImport<BE, Block, Client, SC, Id>
 where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
-	Client::Api: GrandpaApi<Block>,
+	Client::Api: GrandpaApi<Block, Id>,
 	for<'a> &'a Client: BlockImport<Block, Error = ConsensusError>,
+	Id: GrandpaAuthorityId,
 {
 	fn skip_block_justifications(&self, hash: &Block::Hash) -> bool {
 		self.skip_block_justifications
@@ -255,14 +317,15 @@ where
 		&self,
 		header: &Block::Header,
 		hash: Block::Hash,
-	) -> Option<PendingChange<Block::Hash, NumberFor<Block>>> {
+	) -> Option<PendingChange<Block::Hash, NumberFor<Block>, Id>> {
 		// check for forced authority set hard forks
 		if let Some(change) = self.authority_set_hard_forks.lock().get(&hash) {
 			return Some(change.clone())
 		}
 
 		// check for forced change.
-		if let Some((median_last_finalized, change)) = find_forced_change::<Block>(header) {
+		if let Some((median_last_finalized, change)) = find_forced_change_generic::<Block, Id>(header)
+		{
 			return Some(PendingChange {
 				next_authorities: change.next_authorities,
 				delay: change.delay,
@@ -273,7 +336,7 @@ where
 		}
 
 		// check normal scheduled change.
-		let change = find_scheduled_change::<Block>(header)?;
+		let change = find_scheduled_change_generic::<Block, Id>(header)?;
 		Some(PendingChange {
 			next_authorities: change.next_authorities,
 			delay: change.delay,
@@ -288,21 +351,21 @@ where
 		block: &mut BlockImportParams<Block>,
 		hash: Block::Hash,
 		initial_sync: bool,
-	) -> Result<PendingSetChanges<Block>, ConsensusError> {
+	) -> Result<PendingSetChanges<Block, Id>, ConsensusError> {
 		// when we update the authorities, we need to hold the lock
 		// until the block is written to prevent a race if we need to restore
 		// the old authority set on error or panic.
-		struct InnerGuard<'a, H, N> {
-			old: Option<AuthoritySet<H, N>>,
-			guard: Option<SharedDataLocked<'a, AuthoritySet<H, N>>>,
+		struct InnerGuard<'a, H, N, Id> {
+			old: Option<AuthoritySet<H, N, Id>>,
+			guard: Option<SharedDataLocked<'a, AuthoritySet<H, N, Id>>>,
 		}
 
-		impl<'a, H, N> InnerGuard<'a, H, N> {
-			fn as_mut(&mut self) -> &mut AuthoritySet<H, N> {
+		impl<'a, H, N, Id> InnerGuard<'a, H, N, Id> {
+			fn as_mut(&mut self) -> &mut AuthoritySet<H, N, Id> {
 				self.guard.as_mut().expect("only taken on deconstruction; qed")
 			}
 
-			fn set_old(&mut self, old: AuthoritySet<H, N>) {
+			fn set_old(&mut self, old: AuthoritySet<H, N, Id>) {
 				if self.old.is_none() {
 					// ignore "newer" old changes.
 					self.old = Some(old);
@@ -311,14 +374,14 @@ where
 
 			fn consume(
 				mut self,
-			) -> Option<(AuthoritySet<H, N>, SharedDataLocked<'a, AuthoritySet<H, N>>)> {
+			) -> Option<(AuthoritySet<H, N, Id>, SharedDataLocked<'a, AuthoritySet<H, N, Id>>)> {
 				self.old
 					.take()
 					.map(|old| (old, self.guard.take().expect("only taken on deconstruction; qed")))
 			}
 		}
 
-		impl<'a, H, N> Drop for InnerGuard<'a, H, N> {
+		impl<'a, H, N, Id> Drop for InnerGuard<'a, H, N, Id> {
 			fn drop(&mut self) {
 				if let (Some(mut guard), Some(old)) = (self.guard.take(), self.old.take()) {
 					*guard = old;
@@ -420,7 +483,7 @@ where
 				AppliedChanges::None => None,
 			};
 
-			crate::aux_schema::update_authority_set::<Block, _, _>(
+			crate::aux_schema::update_authority_set::<Block, _, _, Id>(
 				authorities,
 				authorities_change,
 				|insert| {
@@ -446,7 +509,7 @@ where
 		})?;
 
 		if runtime_version
-			.api_version(&<dyn GrandpaApi<Block>>::ID)
+			.api_version(&<dyn GrandpaApi<Block, Id>>::ID)
 			.map_or(false, |v| v < 3)
 		{
 			// The new API is not supported in this runtime. Try reading directly from storage.
@@ -481,19 +544,24 @@ where
 	) -> Result<ImportResult, ConsensusError> {
 		let hash = block.post_hash();
 		let number = *block.header.number();
-		let new_authority_set = |set_id, authorities: AuthorityList| -> Result<_, ConsensusError> {
-			let authority_set = AuthoritySet::new(
-				authorities.clone(),
-				set_id,
-				fork_tree::ForkTree::new(),
-				Vec::new(),
-				AuthoritySetChanges::empty(),
-			)
-			.ok_or_else(|| ConsensusError::ClientImport("Invalid authority list".into()))?;
-			let new_set =
-				NewAuthoritySet { canon_number: number, canon_hash: hash, set_id, authorities };
-			Ok((authority_set, new_set))
-		};
+		let new_authority_set =
+			|set_id, authorities: AuthorityList<Id>| -> Result<_, ConsensusError> {
+				let authority_set = AuthoritySet::new(
+					authorities.clone(),
+					set_id,
+					fork_tree::ForkTree::new(),
+					Vec::new(),
+					AuthoritySetChanges::empty(),
+				)
+				.ok_or_else(|| ConsensusError::ClientImport("Invalid authority list".into()))?;
+				let new_set = NewAuthoritySet {
+					canon_number: number,
+					canon_hash: hash,
+					set_id,
+					authorities,
+				};
+				Ok((authority_set, new_set))
+			};
 		let warp_sync_authority_set = if let Some((set_id, authorities)) =
 			self.authority_set.warp_sync_authority_set(&hash)
 		{
@@ -504,7 +572,7 @@ where
 				hash,
 			);
 			let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
-			crate::aux_schema::update_authority_set::<Block, _, _>(
+			crate::aux_schema::update_authority_set::<Block, _, _, Id>(
 				&authority_set,
 				Some(&new_set),
 				|insert| {
@@ -530,14 +598,34 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
-						let authorities = self
-							.inner
-							.runtime_api()
-							.grandpa_authorities(hash)
-							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+						let authorities = match self.inner.runtime_api().grandpa_authorities(hash) {
+							Ok(authorities) => authorities,
+							Err(err) if !Id::IS_LEGACY_ED25519 => {
+								let raw = self
+									.inner
+									.executor()
+									.call(
+										hash,
+										"GrandpaApi_grandpa_authorities",
+										&[],
+										CallContext::Offchain,
+									)
+									.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+								let legacy = AuthorityList::<AuthorityId>::decode_all(
+									&mut &raw[..],
+								)
+								.map_err(|_| ConsensusError::ClientImport(err.to_string()))?;
+								legacy
+									.into_iter()
+									.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+									.collect::<Option<AuthorityList<Id>>>()
+									.ok_or_else(|| ConsensusError::ClientImport(err.to_string()))?
+							},
+							Err(err) => return Err(ConsensusError::ClientImport(err.to_string())),
+						};
 						let set_id = self.current_set_id(hash)?;
 						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
-						crate::aux_schema::update_authority_set::<Block, _, _>(
+						crate::aux_schema::update_authority_set::<Block, _, _, Id>(
 							&authority_set,
 							None,
 							|insert| self.inner.insert_aux(insert, []),
@@ -560,14 +648,16 @@ where
 }
 
 #[async_trait::async_trait]
-impl<BE, Block: BlockT, Client, SC> BlockImport<Block> for GrandpaBlockImport<BE, Block, Client, SC>
+impl<BE, Block: BlockT, Client, SC, Id> BlockImport<Block>
+	for GrandpaBlockImport<BE, Block, Client, SC, Id>
 where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
-	Client::Api: GrandpaApi<Block>,
+	Client::Api: GrandpaApi<Block, Id>,
 	for<'a> &'a Client: BlockImport<Block, Error = ConsensusError>,
 	SC: Send + Sync,
+	Id: GrandpaAuthorityId,
 {
 	type Error = ConsensusError;
 
@@ -614,7 +704,7 @@ where
 				}
 				let mut authority_set = self.authority_set.inner_locked();
 				authority_set.authority_set_changes.insert(number);
-				crate::aux_schema::update_authority_set::<Block, _, _>(
+				crate::aux_schema::update_authority_set::<Block, _, _, Id>(
 					&authority_set,
 					None,
 					|insert| {
@@ -761,18 +851,20 @@ where
 	}
 }
 
-impl<Backend, Block: BlockT, Client, SC> GrandpaBlockImport<Backend, Block, Client, SC> {
+impl<Backend, Block: BlockT, Client, SC, Id: GrandpaAuthorityId>
+	GrandpaBlockImport<Backend, Block, Client, SC, Id>
+{
 	pub(crate) fn new(
 		inner: Arc<Client>,
 		justification_import_period: u32,
 		select_chain: SC,
-		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-		send_voter_commands: TracingUnboundedSender<VoterCommand<Block::Hash, NumberFor<Block>>>,
-		authority_set_hard_forks: Vec<(SetId, PendingChange<Block::Hash, NumberFor<Block>>)>,
-		justification_sender: GrandpaJustificationSender<Block>,
+		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>, Id>,
+		send_voter_commands: TracingUnboundedSender<VoterCommand<Block::Hash, NumberFor<Block>, Id>>,
+		authority_set_hard_forks: Vec<(SetId, PendingChange<Block::Hash, NumberFor<Block>, Id>)>,
+		justification_sender: GrandpaJustificationSender<Block, Id>,
 		telemetry: Option<TelemetryHandle>,
 		skip_block_justifications: Option<HashSet<Block::Hash>>,
-	) -> GrandpaBlockImport<Backend, Block, Client, SC> {
+	) -> GrandpaBlockImport<Backend, Block, Client, SC, Id> {
 		// check for and apply any forced authority set hard fork that applies
 		// to the *current* authority set.
 		if let Some((_, change)) = authority_set_hard_forks
@@ -817,10 +909,11 @@ impl<Backend, Block: BlockT, Client, SC> GrandpaBlockImport<Backend, Block, Clie
 	}
 }
 
-impl<BE, Block: BlockT, Client, SC> GrandpaBlockImport<BE, Block, Client, SC>
+impl<BE, Block: BlockT, Client, SC, Id> GrandpaBlockImport<BE, Block, Client, SC, Id>
 where
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
+	Id: GrandpaAuthorityId,
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 {
 	/// Import a block justification and finalize the block.

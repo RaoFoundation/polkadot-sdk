@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use prometheus_endpoint::{register, Gauge, PrometheusError, Registry, U64};
 use sc_client_api::{BlockImportNotification, ImportNotifications};
 use sc_utils::mpsc::TracingUnboundedReceiver;
-use sp_consensus_grandpa::AuthorityId;
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor};
 
 use std::{
@@ -344,7 +344,7 @@ where
 	}
 }
 
-fn warn_authority_wrong_target<H: ::std::fmt::Display>(hash: H, id: AuthorityId) {
+fn warn_authority_wrong_target<H: ::std::fmt::Display, Id: ::std::fmt::Debug>(hash: H, id: Id) {
 	warn!(
 		target: LOG_TARGET,
 		"Authority {:?} signed GRANDPA message with \
@@ -354,7 +354,9 @@ fn warn_authority_wrong_target<H: ::std::fmt::Display>(hash: H, id: AuthorityId)
 	);
 }
 
-impl<Block: BlockT> BlockUntilImported<Block> for SignedMessage<Block::Header> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> BlockUntilImported<Block>
+	for SignedMessage<Block::Header, Id::GrandpaSignature, Id>
+{
 	type Blocked = Self;
 
 	fn needs_waiting<BlockStatus: BlockStatusT<Block>>(
@@ -389,12 +391,18 @@ impl<Block: BlockT> BlockUntilImported<Block> for SignedMessage<Block::Header> {
 
 /// Helper type definition for the stream which waits until vote targets for
 /// signed messages are imported.
-pub(crate) type UntilVoteTargetImported<Block, BlockStatus, BlockSyncRequester, I> = UntilImported<
+pub(crate) type UntilVoteTargetImported<
 	Block,
 	BlockStatus,
 	BlockSyncRequester,
 	I,
-	SignedMessage<<Block as BlockT>::Header>,
+	Id = AuthorityId,
+> = UntilImported<
+	Block,
+	BlockStatus,
+	BlockSyncRequester,
+	I,
+	SignedMessage<<Block as BlockT>::Header, <Id as GrandpaAuthorityId>::GrandpaSignature, Id>,
 >;
 
 /// This blocks a global message import, i.e. a commit or catch up messages,
@@ -406,15 +414,17 @@ pub(crate) type UntilVoteTargetImported<Block, BlockStatus, BlockSyncRequester, 
 /// We use the `Arc`'s reference count to implicitly count the number of outstanding blocks that we
 /// are waiting on for the same message (i.e. other `BlockGlobalMessage` instances with the same
 /// `inner`).
-pub(crate) struct BlockGlobalMessage<Block: BlockT> {
-	inner: Arc<Mutex<Option<CommunicationIn<Block>>>>,
+pub(crate) struct BlockGlobalMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
+	inner: Arc<Mutex<Option<CommunicationIn<Block, Id>>>>,
 	target_number: NumberFor<Block>,
 }
 
-impl<Block: BlockT> Unpin for BlockGlobalMessage<Block> {}
+impl<Block: BlockT, Id: GrandpaAuthorityId> Unpin for BlockGlobalMessage<Block, Id> {}
 
-impl<Block: BlockT> BlockUntilImported<Block> for BlockGlobalMessage<Block> {
-	type Blocked = CommunicationIn<Block>;
+impl<Block: BlockT, Id: GrandpaAuthorityId> BlockUntilImported<Block>
+	for BlockGlobalMessage<Block, Id>
+{
+	type Blocked = CommunicationIn<Block, Id>;
 
 	fn needs_waiting<BlockStatus: BlockStatusT<Block>>(
 		input: Self::Blocked,
@@ -555,8 +565,13 @@ impl<Block: BlockT> BlockUntilImported<Block> for BlockGlobalMessage<Block> {
 
 /// A stream which gates off incoming global messages, i.e. commit and catch up
 /// messages, until all referenced block hashes have been imported.
-pub(crate) type UntilGlobalMessageBlocksImported<Block, BlockStatus, BlockSyncRequester, I> =
-	UntilImported<Block, BlockStatus, BlockSyncRequester, I, BlockGlobalMessage<Block>>;
+pub(crate) type UntilGlobalMessageBlocksImported<
+	Block,
+	BlockStatus,
+	BlockSyncRequester,
+	I,
+	Id = AuthorityId,
+> = UntilImported<Block, BlockStatus, BlockSyncRequester, I, BlockGlobalMessage<Block, Id>>;
 
 #[cfg(test)]
 mod tests {

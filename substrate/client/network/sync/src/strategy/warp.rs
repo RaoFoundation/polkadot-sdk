@@ -66,6 +66,14 @@ pub enum VerificationResult<Block: BlockT> {
 	Complete(SetId, AuthorityList, Block::Header),
 }
 
+/// Proof verification result carrying opaque SCALE-encoded authority state.
+pub enum EncodedVerificationResult<Block: BlockT> {
+	/// Proof is valid, but the target was not reached.
+	Partial(SetId, Vec<u8>, Block::Hash),
+	/// Target finality is proved.
+	Complete(SetId, Vec<u8>, Block::Header),
+}
+
 /// Warp sync backend. Handles retrieving and verifying warp sync proofs.
 pub trait WarpSyncProvider<Block: BlockT>: Send + Sync {
 	/// Generate proof starting at given block hash. The proof is accumulated until maximum proof
@@ -84,6 +92,30 @@ pub trait WarpSyncProvider<Block: BlockT>: Send + Sync {
 	/// Get current list of authorities. This is supposed to be genesis authorities when starting
 	/// sync.
 	fn current_authorities(&self) -> AuthorityList;
+	/// Verify warp proof against SCALE-encoded authority list.
+	///
+	/// Defaults to decoding a legacy `AuthorityList` and delegating to [`Self::verify`].
+	fn verify_encoded(
+		&self,
+		proof: &EncodedProof,
+		set_id: SetId,
+		authorities: Vec<u8>,
+	) -> Result<EncodedVerificationResult<Block>, Box<dyn std::error::Error + Send + Sync>> {
+		let authorities = AuthorityList::decode(&mut &authorities[..])
+			.map_err(|e| format!("Authority list decoding error: {:?}", e))?;
+		match self.verify(proof, set_id, authorities)? {
+			VerificationResult::Partial(set_id, authorities, hash) =>
+				Ok(EncodedVerificationResult::Partial(set_id, authorities.encode(), hash)),
+			VerificationResult::Complete(set_id, authorities, header) =>
+				Ok(EncodedVerificationResult::Complete(set_id, authorities.encode(), header)),
+		}
+	}
+	/// Get SCALE-encoded current list of authorities.
+	///
+	/// Defaults to encoding [`Self::current_authorities`].
+	fn current_authorities_encoded(&self) -> Vec<u8> {
+		self.current_authorities().encode()
+	}
 }
 
 mod rep {
@@ -168,7 +200,7 @@ enum Phase<B: BlockT> {
 	/// Downloading warp proofs.
 	WarpProof {
 		set_id: SetId,
-		authorities: AuthorityList,
+		authorities: Vec<u8>,
 		last_hash: B::Hash,
 		warp_sync_provider: Arc<dyn WarpSyncProvider<B>>,
 	},
@@ -329,7 +361,7 @@ where
 
 		self.phase = Phase::WarpProof {
 			set_id: 0,
-			authorities: warp_sync_provider.current_authorities(),
+			authorities: warp_sync_provider.current_authorities_encoded(),
 			last_hash: self.client.info().genesis_hash,
 			warp_sync_provider: Arc::clone(warp_sync_provider),
 		};
@@ -403,20 +435,20 @@ where
 			return
 		};
 
-		match warp_sync_provider.verify(&response, *set_id, authorities.clone()) {
+		match warp_sync_provider.verify_encoded(&response, *set_id, authorities.clone()) {
 			Err(e) => {
 				debug!(target: LOG_TARGET, "Bad warp proof response: {}", e);
 				self.actions
 					.push(SyncingAction::DropPeer(BadPeer(*peer_id, rep::BAD_WARP_PROOF)))
 			},
-			Ok(VerificationResult::Partial(new_set_id, new_authorities, new_last_hash)) => {
+			Ok(EncodedVerificationResult::Partial(new_set_id, new_authorities, new_last_hash)) => {
 				log::debug!(target: LOG_TARGET, "Verified partial proof, set_id={:?}", new_set_id);
 				*set_id = new_set_id;
 				*authorities = new_authorities;
 				*last_hash = new_last_hash;
 				self.total_proof_bytes += response.0.len() as u64;
 			},
-			Ok(VerificationResult::Complete(new_set_id, _, header)) => {
+			Ok(EncodedVerificationResult::Complete(new_set_id, _, header)) => {
 				log::debug!(
 					target: LOG_TARGET,
 					"Verified complete proof, set_id={:?}. Continuing with target block download: {} ({}).",

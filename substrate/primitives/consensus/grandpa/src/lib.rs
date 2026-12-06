@@ -58,6 +58,132 @@ pub type AuthorityId = app::Public;
 /// Signature for a Grandpa authority.
 pub type AuthoritySignature = app::Signature;
 
+/// Abstraction over the cryptographic authority identity and signature scheme used by GRANDPA.
+///
+/// Defaults to [`AuthorityId`] (Ed25519) across `sp-consensus-grandpa`, `pallet-grandpa`, and
+/// `sc-consensus-grandpa`, while allowing post-quantum or hybrid (Ed25519 + ML-DSA-65) schemes
+/// to reuse the standard `AuthoritySet` (`ForkTree`), voter, gossip, justification, and warp-sync
+/// machinery.
+pub trait GrandpaAuthorityId:
+	sp_runtime::RuntimeAppPublic<Signature = Self::GrandpaSignature>
+	+ Codec
+	+ DecodeWithMemTracking
+	+ codec::MaxEncodedLen
+	+ TypeInfo
+	+ Clone
+	+ Eq
+	+ PartialEq
+	+ Ord
+	+ PartialOrd
+	+ core::hash::Hash
+	+ core::fmt::Debug
+	+ Send
+	+ Sync
+	+ 'static
+{
+	/// Signature produced by an authority of this type.
+	type GrandpaSignature: Codec
+		+ DecodeWithMemTracking
+		+ TypeInfo
+		+ Clone
+		+ Eq
+		+ PartialEq
+		+ core::fmt::Debug
+		+ Send
+		+ Sync
+		+ 'static;
+
+	/// Keystore key type identifier (defaults to [`KEY_TYPE`]).
+	const KEY_TYPE: sp_core::crypto::KeyTypeId = KEY_TYPE;
+
+	/// True only for the legacy untagged Ed25519 [`AuthorityId`] scheme.
+	const IS_LEGACY_ED25519: bool = false;
+
+	/// Cryptographic scheme identifier passed to `Keystore::sign_with`.
+	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId;
+
+	/// Raw public key bytes used for `Keystore::has_keys` and `Keystore::sign_with`.
+	fn raw_public_bytes(&self) -> &[u8];
+
+	/// Verify `signature` over the localized GRANDPA payload `msg`.
+	fn verify_signature(&self, msg: &[u8], signature: &Self::GrandpaSignature) -> bool {
+		self.verify(&msg, signature)
+	}
+
+	/// Decode raw signature bytes returned by `Keystore::sign_with` into `Self::GrandpaSignature`.
+	fn decode_signature(&self, raw: &[u8]) -> Option<Self::GrandpaSignature>;
+
+	/// Convert a legacy untagged Ed25519 authority ID for pre-cutover historical sync and DB
+	/// migration.
+	fn from_legacy_ed25519(_id: AuthorityId) -> Option<Self> {
+		None
+	}
+
+	/// Convert a legacy untagged Ed25519 signature for pre-cutover historical sync and DB
+	/// migration.
+	fn from_legacy_ed25519_sig(_sig: AuthoritySignature) -> Option<Self::GrandpaSignature> {
+		None
+	}
+
+	/// Convert back to a legacy untagged Ed25519 authority ID when this authority uses Ed25519.
+	fn as_legacy_ed25519(&self) -> Option<AuthorityId> {
+		None
+	}
+
+	/// Convert back to a legacy untagged Ed25519 signature when this signature uses Ed25519.
+	fn as_legacy_ed25519_sig(_sig: &Self::GrandpaSignature) -> Option<AuthoritySignature> {
+		None
+	}
+
+	/// Human-readable representation used for telemetry and logs.
+	#[cfg(feature = "std")]
+	fn display_id(&self) -> alloc::string::String {
+		alloc::format!("{:?}", self)
+	}
+}
+
+impl GrandpaAuthorityId for AuthorityId {
+	type GrandpaSignature = AuthoritySignature;
+
+	const IS_LEGACY_ED25519: bool = true;
+
+	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId {
+		sp_core::ed25519::CRYPTO_ID
+	}
+
+	fn raw_public_bytes(&self) -> &[u8] {
+		use sp_core::crypto::ByteArray;
+		self.as_slice()
+	}
+
+	fn decode_signature(&self, raw: &[u8]) -> Option<Self::GrandpaSignature> {
+		use sp_core::crypto::ByteArray;
+		AuthoritySignature::from_slice(raw).ok()
+	}
+
+	fn from_legacy_ed25519(id: AuthorityId) -> Option<Self> {
+		Some(id)
+	}
+
+	fn from_legacy_ed25519_sig(sig: AuthoritySignature) -> Option<Self::GrandpaSignature> {
+		Some(sig)
+	}
+
+	fn as_legacy_ed25519(&self) -> Option<AuthorityId> {
+		Some(self.clone())
+	}
+
+	fn as_legacy_ed25519_sig(sig: &Self::GrandpaSignature) -> Option<AuthoritySignature> {
+		Some(sig.clone())
+	}
+
+	#[cfg(feature = "std")]
+	fn display_id(&self) -> alloc::string::String {
+		use alloc::string::ToString;
+		self.to_string()
+	}
+}
+
 /// The `ConsensusEngineId` of GRANDPA.
 pub const GRANDPA_ENGINE_ID: ConsensusEngineId = *b"FRNK";
 
@@ -74,19 +200,15 @@ pub type SetId = u64;
 pub type RoundNumber = u64;
 
 /// A list of Grandpa authorities with associated weights.
-pub type AuthorityList = Vec<(AuthorityId, AuthorityWeight)>;
+pub type AuthorityList<Id = AuthorityId> = Vec<(Id, AuthorityWeight)>;
 
 /// A GRANDPA message for a substrate chain.
 pub type Message<Header> =
 	finality_grandpa::Message<<Header as HeaderT>::Hash, <Header as HeaderT>::Number>;
 
 /// A signed message.
-pub type SignedMessage<Header> = finality_grandpa::SignedMessage<
-	<Header as HeaderT>::Hash,
-	<Header as HeaderT>::Number,
-	AuthoritySignature,
-	AuthorityId,
->;
+pub type SignedMessage<Header, S = AuthoritySignature, Id = AuthorityId> =
+	finality_grandpa::SignedMessage<<Header as HeaderT>::Hash, <Header as HeaderT>::Number, S, Id>;
 
 /// A primary propose message for this chain's block type.
 pub type PrimaryPropose<Header> =
@@ -98,27 +220,15 @@ pub type Prevote<Header> =
 pub type Precommit<Header> =
 	finality_grandpa::Precommit<<Header as HeaderT>::Hash, <Header as HeaderT>::Number>;
 /// A catch up message for this chain's block type.
-pub type CatchUp<Header> = finality_grandpa::CatchUp<
-	<Header as HeaderT>::Hash,
-	<Header as HeaderT>::Number,
-	AuthoritySignature,
-	AuthorityId,
->;
+pub type CatchUp<Header, S = AuthoritySignature, Id = AuthorityId> =
+	finality_grandpa::CatchUp<<Header as HeaderT>::Hash, <Header as HeaderT>::Number, S, Id>;
 /// A commit message for this chain's block type.
-pub type Commit<Header> = finality_grandpa::Commit<
-	<Header as HeaderT>::Hash,
-	<Header as HeaderT>::Number,
-	AuthoritySignature,
-	AuthorityId,
->;
+pub type Commit<Header, S = AuthoritySignature, Id = AuthorityId> =
+	finality_grandpa::Commit<<Header as HeaderT>::Hash, <Header as HeaderT>::Number, S, Id>;
 
 /// A compact commit message for this chain's block type.
-pub type CompactCommit<Header> = finality_grandpa::CompactCommit<
-	<Header as HeaderT>::Hash,
-	<Header as HeaderT>::Number,
-	AuthoritySignature,
-	AuthorityId,
->;
+pub type CompactCommit<Header, S = AuthoritySignature, Id = AuthorityId> =
+	finality_grandpa::CompactCommit<<Header as HeaderT>::Hash, <Header as HeaderT>::Number, S, Id>;
 
 /// A GRANDPA justification for block finality, it includes a commit message and
 /// an ancestry proof including all headers routing all precommit target blocks
@@ -130,18 +240,18 @@ pub type CompactCommit<Header> = finality_grandpa::CompactCommit<
 /// nodes, and are used by syncing nodes to prove authority set handoffs.
 #[derive(Clone, Encode, Decode, PartialEq, Eq, TypeInfo)]
 #[cfg_attr(feature = "std", derive(Debug))]
-pub struct GrandpaJustification<Header: HeaderT> {
+pub struct GrandpaJustification<Header: HeaderT, S = AuthoritySignature, Id = AuthorityId> {
 	pub round: u64,
-	pub commit: Commit<Header>,
+	pub commit: Commit<Header, S, Id>,
 	pub votes_ancestries: Vec<Header>,
 }
 
 /// A scheduled change of authority set.
 #[derive(Clone, Eq, PartialEq, Encode, Decode, RuntimeDebug, TypeInfo)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-pub struct ScheduledChange<N> {
+pub struct ScheduledChange<N, Id = AuthorityId> {
 	/// The new authorities after the change, along with their respective weights.
-	pub next_authorities: AuthorityList,
+	pub next_authorities: AuthorityList<Id>,
 	/// The number of blocks to delay.
 	pub delay: N,
 }
@@ -149,7 +259,7 @@ pub struct ScheduledChange<N> {
 /// An consensus log item for GRANDPA.
 #[derive(Decode, Encode, PartialEq, Eq, Clone, RuntimeDebug)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-pub enum ConsensusLog<N: Codec> {
+pub enum ConsensusLog<N: Codec, Id = AuthorityId> {
 	/// Schedule an authority set change.
 	///
 	/// The earliest digest of this type in a single block will be respected,
@@ -163,7 +273,7 @@ pub enum ConsensusLog<N: Codec> {
 	/// the digest type it should return the same result regardless of the current
 	/// state.
 	#[codec(index = 1)]
-	ScheduledChange(ScheduledChange<N>),
+	ScheduledChange(ScheduledChange<N, Id>),
 	/// Force an authority set change.
 	///
 	/// Forced changes are applied after a delay of _imported_ blocks,
@@ -179,7 +289,7 @@ pub enum ConsensusLog<N: Codec> {
 	/// the digest type it should return the same result regardless of the current
 	/// state.
 	#[codec(index = 2)]
-	ForcedChange(N, ScheduledChange<N>),
+	ForcedChange(N, ScheduledChange<N, Id>),
 	/// Note that the authority with given index is disabled until the next change.
 	#[codec(index = 3)]
 	OnDisabled(AuthorityIndex),
@@ -193,9 +303,9 @@ pub enum ConsensusLog<N: Codec> {
 	Resume(N),
 }
 
-impl<N: Codec> ConsensusLog<N> {
+impl<N: Codec, Id> ConsensusLog<N, Id> {
 	/// Try to cast the log entry as a contained signal.
-	pub fn try_into_change(self) -> Option<ScheduledChange<N>> {
+	pub fn try_into_change(self) -> Option<ScheduledChange<N, Id>> {
 		match self {
 			ConsensusLog::ScheduledChange(change) => Some(change),
 			_ => None,
@@ -203,7 +313,7 @@ impl<N: Codec> ConsensusLog<N> {
 	}
 
 	/// Try to cast the log entry as a contained forced signal.
-	pub fn try_into_forced_change(self) -> Option<(N, ScheduledChange<N>)> {
+	pub fn try_into_forced_change(self) -> Option<(N, ScheduledChange<N, Id>)> {
 		match self {
 			ConsensusLog::ForcedChange(median, change) => Some((median, change)),
 			_ => None,
@@ -232,15 +342,15 @@ impl<N: Codec> ConsensusLog<N> {
 /// precommit stage) for different blocks. Proving is achieved by collecting the
 /// signed messages of conflicting votes.
 #[derive(Clone, Debug, Decode, DecodeWithMemTracking, Encode, PartialEq, Eq, TypeInfo)]
-pub struct EquivocationProof<H, N> {
+pub struct EquivocationProof<H, N, S = AuthoritySignature, Id = AuthorityId> {
 	set_id: SetId,
-	equivocation: Equivocation<H, N>,
+	equivocation: Equivocation<H, N, S, Id>,
 }
 
-impl<H, N> EquivocationProof<H, N> {
+impl<H, N, S, Id> EquivocationProof<H, N, S, Id> {
 	/// Create a new `EquivocationProof` for the given set id and using the
 	/// given equivocation as proof.
-	pub fn new(set_id: SetId, equivocation: Equivocation<H, N>) -> Self {
+	pub fn new(set_id: SetId, equivocation: Equivocation<H, N, S, Id>) -> Self {
 		EquivocationProof { set_id, equivocation }
 	}
 
@@ -258,7 +368,7 @@ impl<H, N> EquivocationProof<H, N> {
 	}
 
 	/// Returns the authority id of the equivocator.
-	pub fn offender(&self) -> &AuthorityId {
+	pub fn offender(&self) -> &Id {
 		self.equivocation.offender()
 	}
 }
@@ -266,68 +376,36 @@ impl<H, N> EquivocationProof<H, N> {
 /// Wrapper object for GRANDPA equivocation proofs, useful for unifying prevote
 /// and precommit equivocations under a common type.
 #[derive(Clone, Debug, Decode, DecodeWithMemTracking, Encode, PartialEq, Eq, TypeInfo)]
-pub enum Equivocation<H, N> {
+pub enum Equivocation<H, N, S = AuthoritySignature, Id = AuthorityId> {
 	/// Proof of equivocation at prevote stage.
-	Prevote(
-		finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Prevote<H, N>,
-			AuthoritySignature,
-		>,
-	),
+	Prevote(finality_grandpa::Equivocation<Id, finality_grandpa::Prevote<H, N>, S>),
 	/// Proof of equivocation at precommit stage.
-	Precommit(
-		finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Precommit<H, N>,
-			AuthoritySignature,
-		>,
-	),
+	Precommit(finality_grandpa::Equivocation<Id, finality_grandpa::Precommit<H, N>, S>),
 }
 
-impl<H, N>
-	From<
-		finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Prevote<H, N>,
-			AuthoritySignature,
-		>,
-	> for Equivocation<H, N>
+impl<H, N, S, Id> From<finality_grandpa::Equivocation<Id, finality_grandpa::Prevote<H, N>, S>>
+	for Equivocation<H, N, S, Id>
 {
 	fn from(
-		equivocation: finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Prevote<H, N>,
-			AuthoritySignature,
-		>,
+		equivocation: finality_grandpa::Equivocation<Id, finality_grandpa::Prevote<H, N>, S>,
 	) -> Self {
 		Equivocation::Prevote(equivocation)
 	}
 }
 
-impl<H, N>
-	From<
-		finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Precommit<H, N>,
-			AuthoritySignature,
-		>,
-	> for Equivocation<H, N>
+impl<H, N, S, Id> From<finality_grandpa::Equivocation<Id, finality_grandpa::Precommit<H, N>, S>>
+	for Equivocation<H, N, S, Id>
 {
 	fn from(
-		equivocation: finality_grandpa::Equivocation<
-			AuthorityId,
-			finality_grandpa::Precommit<H, N>,
-			AuthoritySignature,
-		>,
+		equivocation: finality_grandpa::Equivocation<Id, finality_grandpa::Precommit<H, N>, S>,
 	) -> Self {
 		Equivocation::Precommit(equivocation)
 	}
 }
 
-impl<H, N> Equivocation<H, N> {
+impl<H, N, S, Id> Equivocation<H, N, S, Id> {
 	/// Returns the authority id of the equivocator.
-	pub fn offender(&self) -> &AuthorityId {
+	pub fn offender(&self) -> &Id {
 		match self {
 			Equivocation::Prevote(ref equivocation) => &equivocation.identity,
 			Equivocation::Precommit(ref equivocation) => &equivocation.identity,
@@ -350,6 +428,18 @@ where
 	H: Clone + Encode + PartialEq,
 	N: Clone + Encode + PartialEq,
 {
+	check_equivocation_proof_generic::<H, N, AuthorityId>(report)
+}
+
+/// Generic equivocation proof verifier parameterized over [`GrandpaAuthorityId`].
+pub fn check_equivocation_proof_generic<H, N, Id>(
+	report: EquivocationProof<H, N, Id::GrandpaSignature, Id>,
+) -> bool
+where
+	H: Clone + Encode + PartialEq,
+	N: Clone + Encode + PartialEq,
+	Id: GrandpaAuthorityId,
+{
 	// NOTE: the bare `Prevote` and `Precommit` types don't share any trait,
 	// this is implemented as a macro to avoid duplication.
 	macro_rules! check {
@@ -362,7 +452,7 @@ where
 			}
 
 			// check signatures on both votes are valid
-			let valid_first = check_message_signature(
+			let valid_first = check_message_signature_generic(
 				&$message($equivocation.first.0),
 				&$equivocation.identity,
 				&$equivocation.first.1,
@@ -370,7 +460,7 @@ where
 				report.set_id,
 			);
 
-			let valid_second = check_message_signature(
+			let valid_second = check_message_signature_generic(
 				&$message($equivocation.second.0),
 				&$equivocation.identity,
 				&$equivocation.second.1,
@@ -428,6 +518,29 @@ where
 	check_message_signature_with_buffer(message, id, signature, round, set_id, &mut Vec::new())
 }
 
+/// Generic message signature check parameterized over [`GrandpaAuthorityId`].
+pub fn check_message_signature_generic<H, N, Id>(
+	message: &finality_grandpa::Message<H, N>,
+	id: &Id,
+	signature: &Id::GrandpaSignature,
+	round: RoundNumber,
+	set_id: SetId,
+) -> bool
+where
+	H: Encode,
+	N: Encode,
+	Id: GrandpaAuthorityId,
+{
+	check_message_signature_with_buffer_generic(
+		message,
+		id,
+		signature,
+		round,
+		set_id,
+		&mut Vec::new(),
+	)
+}
+
 /// Check a message signature by encoding the message as a localized payload and
 /// verifying the provided signature using the expected authority id.
 /// The encoding necessary to verify the signature will be done using the given
@@ -444,11 +557,26 @@ where
 	H: Encode,
 	N: Encode,
 {
-	use sp_application_crypto::RuntimeAppPublic;
+	check_message_signature_with_buffer_generic(message, id, signature, round, set_id, buf)
+}
 
+/// Generic buffered message signature check parameterized over [`GrandpaAuthorityId`].
+pub fn check_message_signature_with_buffer_generic<H, N, Id>(
+	message: &finality_grandpa::Message<H, N>,
+	id: &Id,
+	signature: &Id::GrandpaSignature,
+	round: RoundNumber,
+	set_id: SetId,
+	buf: &mut Vec<u8>,
+) -> bool
+where
+	H: Encode,
+	N: Encode,
+	Id: GrandpaAuthorityId,
+{
 	localized_payload_with_buffer(round, set_id, message, buf);
 
-	let valid = id.verify(&buf, signature);
+	let valid = id.verify_signature(&buf, signature);
 
 	if !valid {
 		let log_target = if cfg!(feature = "std") { CLIENT_LOG_TARGET } else { RUNTIME_LOG_TARGET };
@@ -472,15 +600,29 @@ where
 	H: Encode,
 	N: Encode,
 {
-	use sp_application_crypto::AppCrypto;
+	sign_message_generic(keystore, message, public, round, set_id)
+}
 
+/// Generic version of [`sign_message`] using `Keystore::sign_with` and [`GrandpaAuthorityId`].
+#[cfg(feature = "std")]
+pub fn sign_message_generic<H, N, Id>(
+	keystore: KeystorePtr,
+	message: finality_grandpa::Message<H, N>,
+	public: Id,
+	round: RoundNumber,
+	set_id: SetId,
+) -> Option<finality_grandpa::SignedMessage<H, N, Id::GrandpaSignature, Id>>
+where
+	H: Encode,
+	N: Encode,
+	Id: GrandpaAuthorityId,
+{
 	let encoded = localized_payload(round, set_id, &message);
-	let signature = keystore
-		.ed25519_sign(AuthorityId::ID, public.as_ref(), &encoded[..])
+	let raw_sig = keystore
+		.sign_with(Id::KEY_TYPE, public.crypto_id(), public.raw_public_bytes(), &encoded[..])
 		.ok()
-		.flatten()?
-		.try_into()
-		.ok()?;
+		.flatten()?;
+	let signature = public.decode_signature(&raw_sig)?;
 
 	Some(finality_grandpa::SignedMessage { message, signature, id: public })
 }
@@ -504,14 +646,17 @@ sp_api::decl_runtime_apis! {
 	///
 	/// The consensus protocol will coordinate the handoff externally.
 	#[api_version(3)]
-	pub trait GrandpaApi {
+	pub trait GrandpaApi<Id = AuthorityId>
+	where
+		Id: GrandpaAuthorityId,
+	{
 		/// Get the current GRANDPA authorities and weights. This should not change except
 		/// for when changes are scheduled and the corresponding delay has passed.
 		///
 		/// When called at block B, it will return the set of authorities that should be
 		/// used to finalize descendants of this block (B+1, B+2, ...). The block B itself
 		/// is finalized by the authorities from block B-1.
-		fn grandpa_authorities() -> AuthorityList;
+		fn grandpa_authorities() -> AuthorityList<Id>;
 
 		/// Submits an unsigned extrinsic to report an equivocation. The caller
 		/// must provide the equivocation proof and a key ownership proof
@@ -522,7 +667,7 @@ sp_api::decl_runtime_apis! {
 		/// reporting is disabled for the given runtime (i.e. this method is
 		/// hardcoded to return `None`). Only useful in an offchain context.
 		fn submit_report_equivocation_unsigned_extrinsic(
-			equivocation_proof: EquivocationProof<Block::Hash, NumberFor<Block>>,
+			equivocation_proof: EquivocationProof<Block::Hash, NumberFor<Block>, Id::GrandpaSignature, Id>,
 			key_owner_proof: OpaqueKeyOwnershipProof,
 		) -> Option<()>;
 
@@ -539,7 +684,7 @@ sp_api::decl_runtime_apis! {
 		/// older states to be available.
 		fn generate_key_ownership_proof(
 			set_id: SetId,
-			authority_id: AuthorityId,
+			authority_id: Id,
 		) -> Option<OpaqueKeyOwnershipProof>;
 
 		/// Get current GRANDPA authority set id.

@@ -96,7 +96,7 @@ use sc_network_gossip::{MessageIntent, ValidatorContext};
 use sc_network_types::PeerId;
 use sc_telemetry::{telemetry, TelemetryHandle, CONSENSUS_DEBUG};
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
-use sp_consensus_grandpa::AuthorityId;
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 use sp_runtime::traits::{Block as BlockT, NumberFor, Zero};
 
 use super::{benefit, cost, Round, SetId, NEIGHBOR_REBROADCAST_PERIOD};
@@ -331,20 +331,210 @@ fn neighbor_topics<B: BlockT>(view: &View<NumberFor<B>>) -> Vec<B::Hash> {
 /// Grandpa gossip message type.
 /// This is the root type that gets encoded and sent on the network.
 #[derive(Debug, Encode, Decode)]
-pub(super) enum GossipMessage<Block: BlockT> {
+pub(crate) enum GossipMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// Grandpa message with round and set info.
-	Vote(VoteMessage<Block>),
+	Vote(VoteMessage<Block, Id>),
 	/// Grandpa commit message with round and set info.
-	Commit(FullCommitMessage<Block>),
+	Commit(FullCommitMessage<Block, Id>),
 	/// A neighbor packet. Not repropagated.
 	Neighbor(VersionedNeighborPacket<NumberFor<Block>>),
 	/// Grandpa catch up request message with round and set info. Not repropagated.
 	CatchUpRequest(CatchUpRequestMessage),
 	/// Grandpa catch up message with round and set info. Not repropagated.
-	CatchUp(FullCatchUpMessage<Block>),
+	CatchUp(FullCatchUpMessage<Block, Id>),
 }
 
-impl<Block: BlockT> From<NeighborPacket<NumberFor<Block>>> for GossipMessage<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> GossipMessage<Block, Id> {
+	/// Encode in legacy Ed25519 wire format when all contained keys/signatures are legacy Ed25519.
+	pub(crate) fn encode_wire(&self) -> Vec<u8> {
+		if !Id::IS_LEGACY_ED25519 {
+			match self {
+				GossipMessage::Vote(v) =>
+					if let (Some(id), Some(sig)) = (
+						v.message.id.as_legacy_ed25519(),
+						Id::as_legacy_ed25519_sig(&v.message.signature),
+					) {
+						return GossipMessage::<Block, AuthorityId>::Vote(VoteMessage {
+							round: v.round,
+							set_id: v.set_id,
+							message: finality_grandpa::SignedMessage {
+								message: v.message.message.clone(),
+								signature: sig,
+								id,
+							},
+						})
+						.encode()
+					},
+				GossipMessage::Commit(c) => {
+					let legacy_auth: Option<Vec<_>> = c
+						.message
+						.auth_data
+						.iter()
+						.map(|(sig, id)| Some((Id::as_legacy_ed25519_sig(sig)?, id.as_legacy_ed25519()?)))
+						.collect();
+					if let Some(auth_data) = legacy_auth {
+						return GossipMessage::<Block, AuthorityId>::Commit(FullCommitMessage {
+							round: c.round,
+							set_id: c.set_id,
+							message: finality_grandpa::CompactCommit {
+								target_hash: c.message.target_hash,
+								target_number: c.message.target_number,
+								precommits: c.message.precommits.clone(),
+								auth_data,
+							},
+						})
+						.encode()
+					}
+				},
+				GossipMessage::CatchUp(cu) => {
+					let legacy_prevotes: Option<Vec<_>> = cu
+						.message
+						.prevotes
+						.iter()
+						.map(|v| {
+							Some(finality_grandpa::SignedPrevote {
+								prevote: v.prevote.clone(),
+								signature: Id::as_legacy_ed25519_sig(&v.signature)?,
+								id: v.id.as_legacy_ed25519()?,
+							})
+						})
+						.collect();
+					let legacy_precommits: Option<Vec<_>> = cu
+						.message
+						.precommits
+						.iter()
+						.map(|v| {
+							Some(finality_grandpa::SignedPrecommit {
+								precommit: v.precommit.clone(),
+								signature: Id::as_legacy_ed25519_sig(&v.signature)?,
+								id: v.id.as_legacy_ed25519()?,
+							})
+						})
+						.collect();
+					if let (Some(prevotes), Some(precommits)) = (legacy_prevotes, legacy_precommits)
+					{
+						return GossipMessage::<Block, AuthorityId>::CatchUp(FullCatchUpMessage {
+							set_id: cu.set_id,
+							message: finality_grandpa::CatchUp {
+								round_number: cu.message.round_number,
+								prevotes,
+								precommits,
+								base_hash: cu.message.base_hash,
+								base_number: cu.message.base_number,
+							},
+						})
+						.encode()
+					}
+				},
+				GossipMessage::Neighbor(_) | GossipMessage::CatchUpRequest(_) => {},
+			}
+		}
+		self.encode()
+	}
+
+	/// Decode a gossip message, falling back to the legacy Ed25519 wire format when appropriate.
+	pub(crate) fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		let primary_err = match Self::decode_all(&mut &bytes[..]) {
+			Ok(msg) => return Ok(msg),
+			Err(err) => err,
+		};
+		if !Id::IS_LEGACY_ED25519 {
+			if let Ok(legacy) = GossipMessage::<Block, AuthorityId>::decode_all(&mut &bytes[..]) {
+				let converted = match legacy {
+					GossipMessage::Vote(v) =>
+						if let (Some(id), Some(sig)) = (
+							Id::from_legacy_ed25519(v.message.id),
+							Id::from_legacy_ed25519_sig(v.message.signature),
+						) {
+							Some(GossipMessage::Vote(VoteMessage {
+								round: v.round,
+								set_id: v.set_id,
+								message: finality_grandpa::SignedMessage {
+									message: v.message.message,
+									signature: sig,
+									id,
+								},
+							}))
+						} else {
+							None
+						},
+					GossipMessage::Commit(c) => {
+						let auth_data: Option<Vec<_>> = c
+							.message
+							.auth_data
+							.into_iter()
+							.map(|(sig, id)| {
+								Some((Id::from_legacy_ed25519_sig(sig)?, Id::from_legacy_ed25519(id)?))
+							})
+							.collect();
+						auth_data.map(|auth_data| {
+							GossipMessage::Commit(FullCommitMessage {
+								round: c.round,
+								set_id: c.set_id,
+								message: finality_grandpa::CompactCommit {
+									target_hash: c.message.target_hash,
+									target_number: c.message.target_number,
+									precommits: c.message.precommits,
+									auth_data,
+								},
+							})
+						})
+					},
+					GossipMessage::Neighbor(n) => Some(GossipMessage::Neighbor(n)),
+					GossipMessage::CatchUpRequest(r) => Some(GossipMessage::CatchUpRequest(r)),
+					GossipMessage::CatchUp(cu) => {
+						let prevotes: Option<Vec<_>> = cu
+							.message
+							.prevotes
+							.into_iter()
+							.map(|v| {
+								Some(finality_grandpa::SignedPrevote {
+									prevote: v.prevote,
+									signature: Id::from_legacy_ed25519_sig(v.signature)?,
+									id: Id::from_legacy_ed25519(v.id)?,
+								})
+							})
+							.collect();
+						let precommits: Option<Vec<_>> = cu
+							.message
+							.precommits
+							.into_iter()
+							.map(|v| {
+								Some(finality_grandpa::SignedPrecommit {
+									precommit: v.precommit,
+									signature: Id::from_legacy_ed25519_sig(v.signature)?,
+									id: Id::from_legacy_ed25519(v.id)?,
+								})
+							})
+							.collect();
+						match (prevotes, precommits) {
+							(Some(prevotes), Some(precommits)) =>
+								Some(GossipMessage::CatchUp(FullCatchUpMessage {
+									set_id: cu.set_id,
+									message: finality_grandpa::CatchUp {
+										round_number: cu.message.round_number,
+										prevotes,
+										precommits,
+										base_hash: cu.message.base_hash,
+										base_number: cu.message.base_number,
+									},
+								})),
+							_ => None,
+						}
+					},
+				};
+				if let Some(msg) = converted {
+					return Ok(msg)
+				}
+			}
+		}
+		Err(primary_err)
+	}
+}
+
+impl<Block: BlockT, Id: GrandpaAuthorityId> From<NeighborPacket<NumberFor<Block>>>
+	for GossipMessage<Block, Id>
+{
 	fn from(neighbor: NeighborPacket<NumberFor<Block>>) -> Self {
 		GossipMessage::Neighbor(VersionedNeighborPacket::V1(neighbor))
 	}
@@ -352,30 +542,30 @@ impl<Block: BlockT> From<NeighborPacket<NumberFor<Block>>> for GossipMessage<Blo
 
 /// Network level vote message with topic information.
 #[derive(Debug, Encode, Decode)]
-pub(super) struct VoteMessage<Block: BlockT> {
+pub(crate) struct VoteMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The round this message is from.
-	pub(super) round: Round,
+	pub(crate) round: Round,
 	/// The voter set ID this message is from.
-	pub(super) set_id: SetId,
+	pub(crate) set_id: SetId,
 	/// The message itself.
-	pub(super) message: SignedMessage<Block::Header>,
+	pub(crate) message: SignedMessage<Block::Header, Id::GrandpaSignature, Id>,
 }
 
 /// Network level commit message with topic information.
 #[derive(Debug, Encode, Decode)]
-pub(super) struct FullCommitMessage<Block: BlockT> {
+pub(crate) struct FullCommitMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The round this message is from.
 	pub(super) round: Round,
 	/// The voter set ID this message is from.
 	pub(super) set_id: SetId,
 	/// The compact commit message.
-	pub(super) message: CompactCommit<Block::Header>,
+	pub(super) message: CompactCommit<Block::Header, Id::GrandpaSignature, Id>,
 }
 
 /// V1 neighbor packet. Neighbor packets are sent from nodes to their peers
 /// and are not repropagated. These contain information about the node's state.
 #[derive(Debug, Encode, Decode, Clone)]
-pub(super) struct NeighborPacket<N> {
+pub(crate) struct NeighborPacket<N> {
 	/// The round the node is currently at.
 	pub(super) round: Round,
 	/// The set ID the node is currently at.
@@ -386,7 +576,7 @@ pub(super) struct NeighborPacket<N> {
 
 /// A versioned neighbor packet.
 #[derive(Debug, Encode, Decode)]
-pub(super) enum VersionedNeighborPacket<N> {
+pub(crate) enum VersionedNeighborPacket<N> {
 	#[codec(index = 1)]
 	V1(NeighborPacket<N>),
 }
@@ -401,7 +591,7 @@ impl<N> VersionedNeighborPacket<N> {
 
 /// A catch up request for a given round (or any further round) localized by set id.
 #[derive(Clone, Debug, Encode, Decode)]
-pub(super) struct CatchUpRequestMessage {
+pub(crate) struct CatchUpRequestMessage {
 	/// The round that we want to catch up to.
 	pub(super) round: Round,
 	/// The voter set ID this message is from.
@@ -410,11 +600,11 @@ pub(super) struct CatchUpRequestMessage {
 
 /// Network level catch up message with topic information.
 #[derive(Debug, Encode, Decode)]
-pub(super) struct FullCatchUpMessage<Block: BlockT> {
+pub(crate) struct FullCatchUpMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	/// The voter set ID this message is from.
 	pub(super) set_id: SetId,
 	/// The compact commit message.
-	pub(super) message: CatchUp<Block::Header>,
+	pub(super) message: CatchUp<Block::Header, Id::GrandpaSignature, Id>,
 }
 
 /// Misbehavior that peers can perform.
@@ -742,11 +932,11 @@ impl CatchUpConfig {
 	}
 }
 
-struct Inner<Block: BlockT> {
+struct Inner<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	local_view: Option<LocalView<NumberFor<Block>>>,
 	peers: Peers<NumberFor<Block>>,
 	live_topics: KeepTopics<Block>,
-	authorities: Vec<AuthorityId>,
+	authorities: Vec<Id>,
 	config: crate::Config,
 	next_rebroadcast: Instant,
 	pending_catch_up: PendingCatchUp,
@@ -755,7 +945,7 @@ struct Inner<Block: BlockT> {
 
 type MaybeMessage<Block> = Option<(Vec<PeerId>, NeighborPacket<NumberFor<Block>>)>;
 
-impl<Block: BlockT> Inner<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> Inner<Block, Id> {
 	fn new(config: crate::Config) -> Self {
 		let catch_up_config = if config.observer_enabled {
 			if config.local_role.is_authority() {
@@ -815,7 +1005,7 @@ impl<Block: BlockT> Inner<Block> {
 
 	/// Note that a voter set with given ID has started. Does nothing if the last
 	/// call to the function was with the same `set_id`.
-	fn note_set(&mut self, set_id: SetId, authorities: Vec<AuthorityId>) -> MaybeMessage<Block> {
+	fn note_set(&mut self, set_id: SetId, authorities: Vec<Id>) -> MaybeMessage<Block> {
 		let local_view = match self.local_view {
 			ref mut x @ None => x.get_or_insert(LocalView::new(set_id, Round(1))),
 			Some(ref mut v) => {
@@ -898,7 +1088,7 @@ impl<Block: BlockT> Inner<Block> {
 	fn validate_round_message(
 		&self,
 		who: &PeerId,
-		full: &VoteMessage<Block>,
+		full: &VoteMessage<Block, Id>,
 	) -> Action<Block::Hash> {
 		match self.consider_vote(full.round, full.set_id) {
 			Consider::RejectFuture => return Action::Discard(Misbehavior::FutureMessage.cost()),
@@ -911,7 +1101,11 @@ impl<Block: BlockT> Inner<Block> {
 
 		// ensure authority is part of the set.
 		if !self.authorities.contains(&full.message.id) {
-			debug!(target: LOG_TARGET, "Message from unknown voter: {}", full.message.id);
+			debug!(
+				target: LOG_TARGET,
+				"Message from unknown voter: {}",
+				full.message.id.display_id()
+			);
 			telemetry!(
 				self.config.telemetry;
 				CONSENSUS_DEBUG;
@@ -921,14 +1115,14 @@ impl<Block: BlockT> Inner<Block> {
 			return Action::Discard(cost::UNKNOWN_VOTER)
 		}
 
-		if !sp_consensus_grandpa::check_message_signature(
+		if !sp_consensus_grandpa::check_message_signature_generic(
 			&full.message.message,
 			&full.message.id,
 			&full.message.signature,
 			full.round.0,
 			full.set_id.0,
 		) {
-			debug!(target: LOG_TARGET, "Bad message signature {}", full.message.id);
+			debug!(target: LOG_TARGET, "Bad message signature {}", full.message.id.display_id());
 			telemetry!(
 				self.config.telemetry;
 				CONSENSUS_DEBUG;
@@ -945,7 +1139,7 @@ impl<Block: BlockT> Inner<Block> {
 	fn validate_commit_message(
 		&mut self,
 		who: &PeerId,
-		full: &FullCommitMessage<Block>,
+		full: &FullCommitMessage<Block, Id>,
 	) -> Action<Block::Hash> {
 		if let Err(misbehavior) = self.peers.update_commit_height(who, full.message.target_number) {
 			return Action::Discard(misbehavior.cost())
@@ -984,7 +1178,7 @@ impl<Block: BlockT> Inner<Block> {
 	fn validate_catch_up_message(
 		&mut self,
 		who: &PeerId,
-		full: &FullCatchUpMessage<Block>,
+		full: &FullCatchUpMessage<Block, Id>,
 	) -> Action<Block::Hash> {
 		match &self.pending_catch_up {
 			PendingCatchUp::Requesting { who: peer, request, instant } => {
@@ -1033,8 +1227,8 @@ impl<Block: BlockT> Inner<Block> {
 		&mut self,
 		who: &PeerId,
 		request: CatchUpRequestMessage,
-		set_state: &environment::SharedVoterSetState<Block>,
-	) -> (Option<GossipMessage<Block>>, Action<Block::Hash>) {
+		set_state: &environment::SharedVoterSetState<Block, Id>,
+	) -> (Option<GossipMessage<Block, Id>>, Action<Block::Hash>) {
 		let Some(local_view) = &self.local_view else {
 			return (None, Action::Discard(Misbehavior::OutOfScopeMessage.cost()))
 		};
@@ -1103,7 +1297,7 @@ impl<Block: BlockT> Inner<Block> {
 
 		let (base_hash, base_number) = last_completed_round.base;
 
-		let catch_up = CatchUp::<Block::Header> {
+		let catch_up = CatchUp::<Block::Header, Id::GrandpaSignature, Id> {
 			round_number: last_completed_round.number,
 			prevotes,
 			precommits,
@@ -1111,7 +1305,7 @@ impl<Block: BlockT> Inner<Block> {
 			base_number,
 		};
 
-		let full_catch_up = GossipMessage::CatchUp::<Block>(FullCatchUpMessage {
+		let full_catch_up = GossipMessage::CatchUp::<Block, Id>(FullCatchUpMessage {
 			set_id: request.set_id,
 			message: catch_up,
 		});
@@ -1119,7 +1313,7 @@ impl<Block: BlockT> Inner<Block> {
 		(Some(full_catch_up), Action::Discard(cost::CATCH_UP_REPLY))
 	}
 
-	fn try_catch_up(&mut self, who: &PeerId) -> (Option<GossipMessage<Block>>, Option<Report>) {
+	fn try_catch_up(&mut self, who: &PeerId) -> (Option<GossipMessage<Block, Id>>, Option<Report>) {
 		let mut catch_up = None;
 		let mut report = None;
 
@@ -1146,7 +1340,7 @@ impl<Block: BlockT> Inner<Block> {
 						"Sending catch-up request for round {} to {}", round, who,
 					);
 
-					catch_up = Some(GossipMessage::<Block>::CatchUpRequest(request));
+					catch_up = Some(GossipMessage::<Block, Id>::CatchUpRequest(request));
 				}
 
 				report = catch_up_report;
@@ -1160,7 +1354,7 @@ impl<Block: BlockT> Inner<Block> {
 		&mut self,
 		who: &PeerId,
 		update: NeighborPacket<NumberFor<Block>>,
-	) -> (Vec<Block::Hash>, Action<Block::Hash>, Option<GossipMessage<Block>>, Option<Report>) {
+	) -> (Vec<Block::Hash>, Action<Block::Hash>, Option<GossipMessage<Block, Id>>, Option<Report>) {
 		let update_res = self.peers.update_peer_state(who, update);
 
 		let (cost_benefit, topics) = match update_res {
@@ -1310,24 +1504,24 @@ impl Metrics {
 }
 
 /// A validator for GRANDPA gossip messages.
-pub(super) struct GossipValidator<Block: BlockT> {
-	inner: parking_lot::RwLock<Inner<Block>>,
-	set_state: environment::SharedVoterSetState<Block>,
+pub(super) struct GossipValidator<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
+	inner: parking_lot::RwLock<Inner<Block, Id>>,
+	set_state: environment::SharedVoterSetState<Block, Id>,
 	report_sender: TracingUnboundedSender<PeerReport>,
 	metrics: Option<Metrics>,
 	telemetry: Option<TelemetryHandle>,
 }
 
-impl<Block: BlockT> GossipValidator<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> GossipValidator<Block, Id> {
 	/// Create a new gossip-validator. The current set is initialized to 0. If
 	/// `catch_up_enabled` is set to false then the validator will not issue any
 	/// catch up requests (useful e.g. when running just the GRANDPA observer).
 	pub(super) fn new(
 		config: crate::Config,
-		set_state: environment::SharedVoterSetState<Block>,
+		set_state: environment::SharedVoterSetState<Block, Id>,
 		prometheus_registry: Option<&Registry>,
 		telemetry: Option<TelemetryHandle>,
-	) -> (GossipValidator<Block>, TracingUnboundedReceiver<PeerReport>) {
+	) -> (GossipValidator<Block, Id>, TracingUnboundedReceiver<PeerReport>) {
 		let metrics = match prometheus_registry.map(Metrics::register) {
 			Some(Ok(metrics)) => Some(metrics),
 			Some(Err(e)) => {
@@ -1362,7 +1556,7 @@ impl<Block: BlockT> GossipValidator<Block> {
 
 	/// Note that a voter set with given ID has started. Updates the current set to given
 	/// value and initializes the round to 0.
-	pub(super) fn note_set<F>(&self, set_id: SetId, authorities: Vec<AuthorityId>, send_neighbor: F)
+	pub(super) fn note_set<F>(&self, set_id: SetId, authorities: Vec<Id>, send_neighbor: F)
 	where
 		F: FnOnce(Vec<PeerId>, NeighborPacket<NumberFor<Block>>),
 	{
@@ -1403,8 +1597,8 @@ impl<Block: BlockT> GossipValidator<Block> {
 	pub(super) fn do_validate(
 		&self,
 		who: &PeerId,
-		mut data: &[u8],
-	) -> (Action<Block::Hash>, Vec<Block::Hash>, Option<GossipMessage<Block>>) {
+		data: &[u8],
+	) -> (Action<Block::Hash>, Vec<Block::Hash>, Option<GossipMessage<Block, Id>>) {
 		let mut broadcast_topics = Vec::new();
 		let mut peer_reply = None;
 
@@ -1412,7 +1606,7 @@ impl<Block: BlockT> GossipValidator<Block> {
 		let message_name;
 
 		let action = {
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			match GossipMessage::<Block, Id>::decode_maybe_legacy(data) {
 				Ok(GossipMessage::Vote(ref message)) => {
 					message_name = Some("vote");
 					self.inner.write().validate_round_message(who, message)
@@ -1478,12 +1672,14 @@ impl<Block: BlockT> GossipValidator<Block> {
 	}
 
 	#[cfg(test)]
-	fn inner(&self) -> &parking_lot::RwLock<Inner<Block>> {
+	fn inner(&self) -> &parking_lot::RwLock<Inner<Block, Id>> {
 		&self.inner
 	}
 }
 
-impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Block> {
+impl<Block: BlockT, Id: GrandpaAuthorityId> sc_network_gossip::Validator<Block>
+	for GossipValidator<Block, Id>
+{
 	fn new_peer(
 		&self,
 		context: &mut dyn ValidatorContext<Block>,
@@ -1502,7 +1698,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 		};
 
 		if let Some(packet) = packet {
-			let packet_data = GossipMessage::<Block>::from(packet).encode();
+			let packet_data = GossipMessage::<Block, Id>::from(packet).encode_wire();
 			context.send_message(who, packet_data);
 		}
 	}
@@ -1521,7 +1717,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 
 		// not with lock held!
 		if let Some(msg) = peer_reply {
-			context.send_message(who, msg.encode());
+			context.send_message(who, msg.encode_wire());
 		}
 
 		for topic in broadcast_topics {
@@ -1564,7 +1760,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 			(RwLockWriteGuard::downgrade(inner), do_rebroadcast)
 		};
 
-		Box::new(move |who, intent, topic, mut data| {
+		Box::new(move |who, intent, topic, data| {
 			if let MessageIntent::PeriodicRebroadcast = intent {
 				return do_rebroadcast
 			}
@@ -1602,7 +1798,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 				return false // cannot evaluate until we have a local view.
 			};
 
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			match GossipMessage::<Block, Id>::decode_maybe_legacy(data) {
 				Err(_) => false,
 				Ok(GossipMessage::Commit(full)) => {
 					// we only broadcast commit messages if they're for the same
@@ -1623,7 +1819,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 
 	fn message_expired<'a>(&'a self) -> Box<dyn FnMut(Block::Hash, &[u8]) -> bool + 'a> {
 		let inner = self.inner.read();
-		Box::new(move |topic, mut data| {
+		Box::new(move |topic, data| {
 			// if the topic is not one of the ones that we are keeping at the moment,
 			// it is expired.
 			match inner.live_topics.topic_info(&topic) {
@@ -1638,7 +1834,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 			};
 
 			// global messages -- only keep the best commit.
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			match GossipMessage::<Block, Id>::decode_maybe_legacy(data) {
 				Err(_) => true,
 				Ok(GossipMessage::Commit(full)) => match local_view.last_commit {
 					Some((number, round, set_id)) =>

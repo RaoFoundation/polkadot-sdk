@@ -17,6 +17,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use sc_utils::notification::{NotificationSender, NotificationStream, TracingKeyStr};
+use sp_consensus_grandpa::{AuthorityId, GrandpaAuthorityId};
 
 use crate::justification::GrandpaJustification;
 
@@ -24,7 +25,8 @@ use crate::justification::GrandpaJustification;
 ///
 /// Used to send notifications about justifications generated
 /// at the end of a Grandpa round.
-pub type GrandpaJustificationSender<Block> = NotificationSender<GrandpaJustification<Block>>;
+pub type GrandpaJustificationSender<Block, Id = AuthorityId> =
+	NotificationSender<GrandpaJustification<Block, Id>>;
 
 /// The receiving half of the Grandpa justification channel.
 ///
@@ -32,8 +34,18 @@ pub type GrandpaJustificationSender<Block> = NotificationSender<GrandpaJustifica
 /// at the end of a Grandpa round.
 /// The `GrandpaJustificationStream` entity stores the `SharedJustificationSenders`
 /// so it can be used to add more subscriptions.
-pub type GrandpaJustificationStream<Block> =
-	NotificationStream<GrandpaJustification<Block>, GrandpaJustificationsTracingKey>;
+pub type GrandpaJustificationStream<Block, Id = AuthorityId> =
+	NotificationStream<GrandpaJustification<Block, Id>, GrandpaJustificationsTracingKey>;
+
+/// Type alias helper ensuring `Id` implements [`GrandpaAuthorityId`].
+#[allow(dead_code)]
+pub(crate) type CheckedGrandpaJustificationSender<Block, Id> =
+	GrandpaJustificationSender<Block, Id>;
+
+const _: fn() = || {
+	fn _assert<T: GrandpaAuthorityId>() {}
+	_assert::<AuthorityId>();
+};
 
 /// Provides tracing key for GRANDPA justifications stream.
 #[derive(Clone)]

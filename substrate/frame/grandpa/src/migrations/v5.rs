@@ -25,14 +25,30 @@ use frame_support::{
 	traits::{Get, UncheckedOnRuntimeUpgrade},
 	weights::Weight,
 };
-use sp_consensus_grandpa::AuthorityList;
+use sp_consensus_grandpa::{AuthorityId, AuthorityList, GrandpaAuthorityId};
 
 const GRANDPA_AUTHORITIES_KEY: &[u8] = b":grandpa_authorities";
 
-fn load_authority_list() -> AuthorityList {
+fn load_authority_list<Id: GrandpaAuthorityId>() -> AuthorityList<Id> {
 	storage::unhashed::get_raw(GRANDPA_AUTHORITIES_KEY).map_or_else(
 		|| Vec::new(),
-		|l| <(u8, AuthorityList)>::decode(&mut &l[..]).unwrap_or_default().1,
+		|l| {
+			if let Ok((_, list)) = <(u8, AuthorityList<Id>)>::decode(&mut &l[..]) {
+				return list
+			}
+			if !Id::IS_LEGACY_ED25519 {
+				if let Ok((_, legacy)) = <(u8, AuthorityList<AuthorityId>)>::decode(&mut &l[..]) {
+					if let Some(converted) = legacy
+						.into_iter()
+						.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+						.collect::<Option<Vec<_>>>()
+					{
+						return converted
+					}
+				}
+			}
+			Vec::new()
+		},
 	)
 }
 
@@ -44,7 +60,7 @@ impl<T: crate::Config> UncheckedOnRuntimeUpgrade for UncheckedMigrateImpl<T> {
 	fn pre_upgrade() -> Result<Vec<u8>, sp_runtime::TryRuntimeError> {
 		use codec::Encode;
 
-		let authority_list_len = load_authority_list().len() as u32;
+		let authority_list_len = load_authority_list::<T::AuthorityId>().len() as u32;
 
 		if authority_list_len > T::MaxAuthorities::get() {
 			return Err(
@@ -69,7 +85,7 @@ impl<T: crate::Config> UncheckedOnRuntimeUpgrade for UncheckedMigrateImpl<T> {
 		);
 
 		frame_support::ensure!(
-			load_authority_list().is_empty(),
+			load_authority_list::<T::AuthorityId>().is_empty(),
 			"Old authority list shouldn't exist anymore"
 		);
 
@@ -78,8 +94,8 @@ impl<T: crate::Config> UncheckedOnRuntimeUpgrade for UncheckedMigrateImpl<T> {
 
 	fn on_runtime_upgrade() -> Weight {
 		crate::Authorities::<T>::put(
-			&BoundedAuthorityList::<T::MaxAuthorities>::force_from(
-				load_authority_list(),
+			&BoundedAuthorityList::<T::MaxAuthorities, T::AuthorityId>::force_from(
+				load_authority_list::<T::AuthorityId>(),
 				Some("Grandpa: `Config::MaxAuthorities` is smaller than the actual number of authorities.")
 			)
 		);

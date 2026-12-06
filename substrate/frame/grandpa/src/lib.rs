@@ -32,7 +32,7 @@ extern crate alloc;
 
 // Re-export since this is necessary for `impl_apis` in runtime.
 pub use sp_consensus_grandpa::{
-	self as fg_primitives, AuthorityId, AuthorityList, AuthorityWeight,
+	self as fg_primitives, AuthorityId, AuthorityList, AuthorityWeight, GrandpaAuthorityId,
 };
 
 use alloc::{boxed::Box, vec::Vec};
@@ -86,9 +86,12 @@ pub mod pallet {
 	pub trait Config: frame_system::Config {
 		/// The event type of this module.
 		#[allow(deprecated)]
-		type RuntimeEvent: From<Event>
+		type RuntimeEvent: From<Event<Self>>
 			+ Into<<Self as frame_system::Config>::RuntimeEvent>
 			+ IsType<<Self as frame_system::Config>::RuntimeEvent>;
+
+		/// Authority identity & signature scheme used by GRANDPA.
+		type AuthorityId: GrandpaAuthorityId + MaybeSerializeDeserialize;
 
 		/// Weights for this pallet.
 		type WeightInfo: WeightInfo;
@@ -120,7 +123,15 @@ pub mod pallet {
 		/// (from an offchain context).
 		type EquivocationReportSystem: OffenceReportSystem<
 			Option<Self::AccountId>,
-			(EquivocationProof<Self::Hash, BlockNumberFor<Self>>, Self::KeyOwnerProof),
+			(
+				EquivocationProof<
+					Self::Hash,
+					BlockNumberFor<Self>,
+					<Self::AuthorityId as GrandpaAuthorityId>::GrandpaSignature,
+					Self::AuthorityId,
+				>,
+				Self::KeyOwnerProof,
+			),
 		>;
 	}
 
@@ -199,7 +210,14 @@ pub mod pallet {
 		))]
 		pub fn report_equivocation(
 			origin: OriginFor<T>,
-			equivocation_proof: Box<EquivocationProof<T::Hash, BlockNumberFor<T>>>,
+			equivocation_proof: Box<
+				EquivocationProof<
+					T::Hash,
+					BlockNumberFor<T>,
+					<T::AuthorityId as GrandpaAuthorityId>::GrandpaSignature,
+					T::AuthorityId,
+				>,
+			>,
 			key_owner_proof: T::KeyOwnerProof,
 		) -> DispatchResultWithPostInfo {
 			let reporter = ensure_signed(origin)?;
@@ -228,7 +246,14 @@ pub mod pallet {
 		))]
 		pub fn report_equivocation_unsigned(
 			origin: OriginFor<T>,
-			equivocation_proof: Box<EquivocationProof<T::Hash, BlockNumberFor<T>>>,
+			equivocation_proof: Box<
+				EquivocationProof<
+					T::Hash,
+					BlockNumberFor<T>,
+					<T::AuthorityId as GrandpaAuthorityId>::GrandpaSignature,
+					T::AuthorityId,
+				>,
+			>,
 			key_owner_proof: T::KeyOwnerProof,
 		) -> DispatchResultWithPostInfo {
 			ensure_none(origin)?;
@@ -268,9 +293,9 @@ pub mod pallet {
 
 	#[pallet::event]
 	#[pallet::generate_deposit(fn deposit_event)]
-	pub enum Event {
+	pub enum Event<T: Config> {
 		/// New authority set has been applied.
-		NewAuthorities { authority_set: AuthorityList },
+		NewAuthorities { authority_set: AuthorityList<T::AuthorityId> },
 		/// Current authority set has been paused.
 		Paused,
 		/// Current authority set has been resumed.
@@ -310,7 +335,7 @@ pub mod pallet {
 	/// Pending change: (signaled at, scheduled change).
 	#[pallet::storage]
 	pub type PendingChange<T: Config> =
-		StorageValue<_, StoredPendingChange<BlockNumberFor<T>, T::MaxAuthorities>>;
+		StorageValue<_, StoredPendingChange<BlockNumberFor<T>, T::MaxAuthorities, T::AuthorityId>>;
 
 	/// next block number where we can force a change.
 	#[pallet::storage]
@@ -341,12 +366,12 @@ pub mod pallet {
 	/// The current list of authorities.
 	#[pallet::storage]
 	pub type Authorities<T: Config> =
-		StorageValue<_, BoundedAuthorityList<T::MaxAuthorities>, ValueQuery>;
+		StorageValue<_, BoundedAuthorityList<T::MaxAuthorities, T::AuthorityId>, ValueQuery>;
 
 	#[derive(frame_support::DefaultNoBound)]
 	#[pallet::genesis_config]
 	pub struct GenesisConfig<T: Config> {
-		pub authorities: AuthorityList,
+		pub authorities: AuthorityList<T::AuthorityId>,
 		#[serde(skip)]
 		pub _config: core::marker::PhantomData<T>,
 	}
@@ -379,20 +404,20 @@ pub trait WeightInfo {
 }
 
 /// Bounded version of `AuthorityList`, `Limit` being the bound
-pub type BoundedAuthorityList<Limit> = WeakBoundedVec<(AuthorityId, AuthorityWeight), Limit>;
+pub type BoundedAuthorityList<Limit, Id = AuthorityId> = WeakBoundedVec<(Id, AuthorityWeight), Limit>;
 
 /// A stored pending change.
 /// `Limit` is the bound for `next_authorities`
 #[derive(Encode, Decode, TypeInfo, MaxEncodedLen)]
-#[codec(mel_bound(N: MaxEncodedLen, Limit: Get<u32>))]
+#[codec(mel_bound(N: MaxEncodedLen, Limit: Get<u32>, Id: MaxEncodedLen))]
 #[scale_info(skip_type_params(Limit))]
-pub struct StoredPendingChange<N, Limit> {
+pub struct StoredPendingChange<N, Limit, Id = AuthorityId> {
 	/// The block number this was scheduled at.
 	pub scheduled_at: N,
 	/// The delay in blocks until it will be applied.
 	pub delay: N,
 	/// The next authority set, weakly bounded in size by `Limit`.
-	pub next_authorities: BoundedAuthorityList<Limit>,
+	pub next_authorities: BoundedAuthorityList<Limit, Id>,
 	/// If defined it means the change was forced and the given block number
 	/// indicates the median last finalized block when the change was signaled.
 	pub forced: Option<N>,
@@ -433,7 +458,8 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Pending change: (signaled at, scheduled change).
-	pub fn pending_change() -> Option<StoredPendingChange<BlockNumberFor<T>, T::MaxAuthorities>> {
+	pub fn pending_change(
+	) -> Option<StoredPendingChange<BlockNumberFor<T>, T::MaxAuthorities, T::AuthorityId>> {
 		PendingChange::<T>::get()
 	}
 
@@ -466,7 +492,7 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Get the current set of authorities, along with their respective weights.
-	pub fn grandpa_authorities() -> AuthorityList {
+	pub fn grandpa_authorities() -> AuthorityList<T::AuthorityId> {
 		Authorities::<T>::get().into_inner()
 	}
 
@@ -510,7 +536,7 @@ impl<T: Config> Pallet<T> {
 	/// No change should be signaled while any change is pending. Returns
 	/// an error if a change is already pending.
 	pub fn schedule_change(
-		next_authorities: AuthorityList,
+		next_authorities: AuthorityList<T::AuthorityId>,
 		in_blocks: BlockNumberFor<T>,
 		forced: Option<BlockNumberFor<T>>,
 	) -> DispatchResult {
@@ -549,20 +575,21 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Deposit one of this module's logs.
-	fn deposit_log(log: ConsensusLog<BlockNumberFor<T>>) {
+	fn deposit_log(log: ConsensusLog<BlockNumberFor<T>, T::AuthorityId>) {
 		let log = DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode());
 		frame_system::Pallet::<T>::deposit_log(log);
 	}
 
 	// Perform module initialization, abstracted so that it can be called either through genesis
 	// config builder or through `on_genesis_session`.
-	fn initialize(authorities: AuthorityList) {
+	fn initialize(authorities: AuthorityList<T::AuthorityId>) {
 		if !authorities.is_empty() {
 			assert!(Self::grandpa_authorities().is_empty(), "Authorities are already initialized!");
 			Authorities::<T>::put(
-				&BoundedAuthorityList::<T::MaxAuthorities>::try_from(authorities).expect(
-					"Grandpa: `Config::MaxAuthorities` is smaller than the number of genesis authorities!",
-				),
+				&BoundedAuthorityList::<T::MaxAuthorities, T::AuthorityId>::try_from(authorities)
+					.expect(
+						"Grandpa: `Config::MaxAuthorities` is smaller than the number of genesis authorities!",
+					),
 			);
 		}
 
@@ -577,7 +604,12 @@ impl<T: Config> Pallet<T> {
 	/// will push the transaction to the pool. Only useful in an offchain
 	/// context.
 	pub fn submit_unsigned_equivocation_report(
-		equivocation_proof: EquivocationProof<T::Hash, BlockNumberFor<T>>,
+		equivocation_proof: EquivocationProof<
+			T::Hash,
+			BlockNumberFor<T>,
+			<T::AuthorityId as GrandpaAuthorityId>::GrandpaSignature,
+			T::AuthorityId,
+		>,
 		key_owner_proof: T::KeyOwnerProof,
 	) -> Option<()> {
 		T::EquivocationReportSystem::publish_evidence((equivocation_proof, key_owner_proof)).ok()
@@ -592,18 +624,18 @@ impl<T: Config> Pallet<T> {
 }
 
 impl<T: Config> sp_runtime::BoundToRuntimeAppPublic for Pallet<T> {
-	type Public = AuthorityId;
+	type Public = T::AuthorityId;
 }
 
 impl<T: Config> OneSessionHandler<T::AccountId> for Pallet<T>
 where
 	T: pallet_session::Config,
 {
-	type Key = AuthorityId;
+	type Key = T::AuthorityId;
 
 	fn on_genesis_session<'a, I: 'a>(validators: I)
 	where
-		I: Iterator<Item = (&'a T::AccountId, AuthorityId)>,
+		I: Iterator<Item = (&'a T::AccountId, T::AuthorityId)>,
 	{
 		let authorities = validators.map(|(_, k)| (k, 1)).collect::<Vec<_>>();
 		Self::initialize(authorities);
@@ -611,7 +643,7 @@ where
 
 	fn on_new_session<'a, I: 'a>(changed: bool, validators: I, _queued_validators: I)
 	where
-		I: Iterator<Item = (&'a T::AccountId, AuthorityId)>,
+		I: Iterator<Item = (&'a T::AccountId, T::AuthorityId)>,
 	{
 		// Always issue a change if `session` says that the validators have changed.
 		// Even if their session keys are the same as before, the underlying economic
