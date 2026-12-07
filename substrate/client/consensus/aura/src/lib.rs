@@ -201,7 +201,7 @@ where
 		+ Send
 		+ Sync
 		+ ExecutorProvider<B>,
-	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
+	C::Api: AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 	SC: SelectChain<B>,
 	I: BlockImport<B> + Send + Sync + 'static,
 	PF: Environment<B, Error = Error> + Send + Sync + 'static,
@@ -308,7 +308,7 @@ where
 		+ Send
 		+ Sync
 		+ ExecutorProvider<B>,
-	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
+	C::Api: AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 	PF: Environment<B, Error = Error> + Send + Sync + 'static,
 	PF::Proposer: Proposer<B, Error = Error>,
 	P: AuraConsensusPair + 'static,
@@ -359,7 +359,7 @@ impl<B, C, E, I, P, Error, SO, L, BS> sc_consensus_slots::SimpleSlotWorker<B>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B> + BlockOf + HeaderBackend<B> + Sync + ExecutorProvider<B>,
-	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
+	C::Api: AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 	E: Environment<B, Error = Error> + Send + Sync,
 	E::Proposer: Proposer<B, Error = Error>,
 	I: BlockImport<B> + Send + Sync + 'static,
@@ -389,7 +389,7 @@ where
 	}
 
 	fn aux_data(&self, header: &B::Header, slot: Slot) -> Result<Self::AuxData, ConsensusError> {
-		authorities(
+		authorities::<P, B, C>(
 			self.client.as_ref(),
 			header.hash(),
 			*header.number() + 1u32.into(),
@@ -600,40 +600,51 @@ where
 	Ok(from_slot)
 }
 
-fn authorities<A, B, C>(
+fn authorities<P, B, C>(
 	client: &C,
 	parent_hash: B::Hash,
 	context_block_number: NumberFor<B>,
 	slot: Slot,
 	compatibility_mode: &CompatibilityMode<NumberFor<B>>,
-) -> Result<Vec<A>, ConsensusError>
+) -> Result<Vec<AuthorityId<P>>, ConsensusError>
 where
-	A: Codec + Debug,
+	P: AuraConsensusPair,
 	B: BlockT,
 	C: ProvideRuntimeApi<B> + ExecutorProvider<B>,
-	C::Api: AuraApi<B, A> + ApiExt<B> + PqConsensusApi<B>,
+	C::Api: AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 {
 	let runtime_api = client.runtime_api();
-	let legacy = !runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
+	let has_pq_api = runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
 		log::warn!(target: LOG_TARGET, "Could not detect PQ Aura API at {parent_hash:?}: {error:?}");
 		ConsensusError::InvalidAuthoritiesSet
 	})?;
 
-	if legacy {
-		let raw = client.executor().call(parent_hash, "AuraApi_authorities", &[], CallContext::Offchain)
+	if !has_pq_api {
+		match compatibility_mode {
+			CompatibilityMode::None => {},
+			CompatibilityMode::UseInitializeBlock { until } =>
+				if *until > context_block_number {
+					runtime_api
+						.initialize_block(
+							parent_hash,
+							&B::Header::new(
+								context_block_number,
+								Default::default(),
+								Default::default(),
+								parent_hash,
+								Default::default(),
+							),
+						)
+						.map_err(|_| ConsensusError::InvalidAuthoritiesSet)?;
+				},
+		}
+		return runtime_api
+			.authorities(parent_hash)
+			.map(|keys| keys.into_iter().map(P::from_api_authority).collect())
 			.map_err(|error| {
 				log::warn!(target: LOG_TARGET, "Could not fetch legacy Aura authorities at {parent_hash:?}: {error:?}");
 				ConsensusError::InvalidAuthoritiesSet
-			})?;
-		let keys = subtensor_pq_consensus::PqAuthorityId::decode_legacy_authorities(&raw)
-			.ok_or(ConsensusError::InvalidAuthoritiesSet)?;
-		return keys
-			.into_iter()
-			.map(|key| {
-				A::decode(&mut key.encode().as_slice())
-					.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
-			})
-			.collect()
+			});
 	}
 
 	if runtime_api
@@ -679,9 +690,37 @@ where
 			},
 	}
 
-	runtime_api
-		.authorities(parent_hash)
-		.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
+	if runtime_api
+		.has_api_with::<dyn PqConsensusApi<B>, _>(parent_hash, |version| version >= 3)
+		.map_err(|error| {
+			log::warn!(target: LOG_TARGET, "Could not check PQ Aura API v3 at {parent_hash:?}: {error:?}");
+			ConsensusError::InvalidAuthoritiesSet
+		})? {
+		let encoded_authorities = runtime_api.aura_authorities(parent_hash).map_err(|error| {
+			log::warn!(target: LOG_TARGET, "Could not fetch PQ Aura authorities at {parent_hash:?}: {error:?}");
+			ConsensusError::InvalidAuthoritiesSet
+		})?;
+		return encoded_authorities
+			.into_iter()
+			.map(|encoded| {
+				codec::DecodeAll::decode_all(&mut encoded.as_slice())
+					.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
+			})
+			.collect();
+	}
+
+	// Compatibility fallback for intermediate runtimes advertising PqConsensusApi v1/v2.
+	let raw = client
+		.executor()
+		.call(parent_hash, "AuraApi_authorities", &[], CallContext::Offchain)
+		.map_err(|error| {
+			log::warn!(target: LOG_TARGET, "Could not fetch Aura authorities at {parent_hash:?}: {error:?}");
+			ConsensusError::InvalidAuthoritiesSet
+		})?;
+	codec::DecodeAll::decode_all(&mut raw.as_slice())
+		.ok()
+		.or_else(|| P::decode_legacy_authorities(&raw))
+		.ok_or(ConsensusError::InvalidAuthoritiesSet)
 }
 
 #[cfg(test)]

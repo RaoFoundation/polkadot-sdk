@@ -96,7 +96,7 @@ sp_api::decl_runtime_apis! {
 	}
 
 	/// Post-quantum consensus activation, selected at the parent block.
-	#[api_version(2)]
+	#[api_version(3)]
 	pub trait PqConsensusApi {
 		/// Aura seals at or after this slot use the scheme on each PQ authority.
 		fn pq_aura_from_slot() -> Option<Slot>;
@@ -105,5 +105,11 @@ sp_api::decl_runtime_apis! {
 		///
 		/// Authorities are SCALE-encoded `AuthorityId` bytes.
 		fn pending_aura_authorities() -> Option<(Slot, Vec<Vec<u8>>)>;
+
+		/// Current Aura authority set as SCALE-encoded `AuthorityId` bytes.
+		///
+		/// Allows `AuraApi::authorities` to remain wire-compatible with 32-byte legacy clients
+		/// prior to PQ activation while PQ-aware clients always read canonical tagged authorities.
+		fn aura_authorities() -> Vec<Vec<u8>>;
 	}
 }

@@ -403,6 +403,31 @@ fn later_rounds_remain_votable_after_legacy_vote() {
 	assert!(next.can_precommit());
 }
 
+#[test]
+fn classical_legacy_yes_remains_legacy_encoded_for_downgrade() {
+	let authority_set = AuthoritySet::<H256, u64>::new(
+		vec![(AuthorityId::Legacy([0x82; 32]), 1)],
+		0,
+		ForkTree::new(),
+		Vec::new(),
+		AuthoritySetChanges::empty(),
+	)
+	.unwrap();
+	let mut current_rounds = CurrentRounds::<TestBlock>::new();
+	current_rounds.insert(6, HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32])));
+	current_rounds.insert(7, HasVoted::No);
+	let state = VoterSetState::Live {
+		completed_rounds: voter_set_state_with_stale_rounds(&authority_set).completed_rounds(),
+		current_rounds,
+	};
+	let encoded = state.encode_for_aux();
+	// Must NOT fall back to the new PQ encoding while all authorities are still classical (#63).
+	assert_ne!(encoded, state.encode());
+	assert!(VoterSetState::<TestBlock>::decode_all(&mut &encoded[..]).is_err());
+	let decoded = VoterSetState::<TestBlock>::decode_with_legacy(&encoded).unwrap();
+	assert_eq!(decoded, state);
+}
+
 // A live pre-501 HasVoted::Precommit stores no signatures: failing to decode it
 // would prevent a voting validator from restarting without equivocating.
 // PROTECTED_REGRESSION: changes require explicit human approval.

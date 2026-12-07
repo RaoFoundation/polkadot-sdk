@@ -711,6 +711,13 @@ impl_runtime_apis! {
 		fn pending_aura_authorities() -> Option<(sp_consensus_aura::Slot, Vec<Vec<u8>>)> {
 			None
 		}
+
+		fn aura_authorities() -> Vec<Vec<u8>> {
+			SubstrateTest::authorities()
+				.into_iter()
+				.map(|auth| AuraId::from(auth).encode())
+				.collect()
+		}
 	}
 
 	impl sp_consensus_babe::BabeApi<Block> for Runtime {

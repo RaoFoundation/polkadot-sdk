@@ -171,18 +171,30 @@ fn ml_schemes_verify_with_explicit_scheme_and_mixed_authorities() {
 	assert_eq!(legacy.encode(), expected_legacy);
 	assert_eq!(legacy.keystore_public_bytes().as_ref(), &[7u8; 32]);
 	assert_eq!(PqAuthorityId::decode(&mut expected_legacy.as_slice()).unwrap(), legacy);
-	assert_eq!(PqAuthorityId::from_raw_vec(&[7; 32]).unwrap(), legacy);
+	assert!(PqAuthorityId::from_raw_vec(&[7; 32]).is_none());
+	assert_eq!(PqAuthorityId::from_raw_vec(&expected_legacy).unwrap(), legacy);
 	assert_eq!(PqAuthorityId::try_from(&expected_legacy[..]).unwrap(), legacy);
+	assert!(PqAuthorityId::try_from([7u8; 32].as_slice()).is_err());
 	// Trailing bytes must be rejected by TryFrom / from_raw_vec (#58).
 	let mut with_trailing = expected_legacy.clone();
 	with_trailing.push(0x99);
 	assert!(PqAuthorityId::try_from(with_trailing.as_slice()).is_err());
 	assert!(PqAuthorityId::from_raw_vec(&with_trailing).is_none());
-	// SLH 32-byte raw public key is distinct from Legacy in encoded/keystore form (#58).
+	// SLH 32-byte raw public key is distinct from Legacy in encoded/keystore form and
+	// generic ByteArray conversions must preserve identity without turning SLH into Legacy (#58).
 	let slh = PqAuthorityId::new(ConsensusSchemeId::SlhDsaShake128s, vec![7; 32]).unwrap();
 	assert_eq!(slh.raw_public_bytes(), &[7; 32]);
 	assert_ne!(slh.encoded_bytes(), legacy.encoded_bytes());
 	assert_eq!(PqAuthorityId::from_raw_vec(&slh.encoded_bytes()).unwrap(), slh);
+	fn generic_roundtrip<T: sp_core::crypto::ByteArray>(value: &T) -> Result<T, ()> {
+		T::from_slice(&value.to_raw_vec())
+	}
+	assert_eq!(generic_roundtrip(&slh).unwrap(), slh);
+	assert_eq!(generic_roundtrip(&legacy).unwrap(), legacy);
+	assert!(<PqAuthorityId as sp_core::crypto::ByteArray>::from_slice(
+		<PqAuthorityId as sp_core::crypto::ByteArray>::as_slice(&slh),
+	)
+	.is_err());
 	// Reject wrong PQ length and invalid variant tags.
 	assert!(PqAuthorityId::decode(&mut [1u8, 2, 0].as_slice()).is_err());
 	assert!(PqAuthorityId::decode(&mut [2u8; 33].as_slice()).is_err());

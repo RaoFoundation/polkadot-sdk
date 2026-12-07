@@ -174,7 +174,7 @@ where
 		+ Sync
 		+ sc_client_api::backend::AuxStore
 		+ sc_client_api::ExecutorProvider<B>,
-	C::Api: BlockBuilderApi<B> + AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
+	C::Api: BlockBuilderApi<B> + AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 	P: AuraConsensusPair,
 	P::Public: Codec + Debug,
 	P::Signature: Codec,
@@ -201,7 +201,7 @@ where
 		let parent_hash = *block.header.parent_hash();
 		let slot = crate::find_pre_digest::<B, <P as AuraConsensusPair>::Signature>(&block.header)
 			.map_err(|e| e.to_string())?;
-		let authorities = authorities(
+		let authorities = authorities::<P, B, C>(
 			self.client.as_ref(),
 			parent_hash,
 			*block.header.number(),
@@ -370,7 +370,7 @@ pub fn import_queue<P, Block, I, C, S, CIDP>(
 where
 	Block: BlockT,
 	C::Api: BlockBuilderApi<Block>
-		+ AuraApi<Block, AuthorityId<P>>
+		+ AuraApi<Block, P::ApiAuthorityId>
 		+ ApiExt<Block>
 		+ PqConsensusApi<Block>,
 	C: 'static

@@ -293,12 +293,21 @@ impl PqAuthorityId {
 		self.encode()
 	}
 
-	/// Decode a full encoded authority, rejecting trailing bytes.
+	/// Decode a canonical SCALE-encoded authority, rejecting untagged raw 32-byte
+	/// slices and trailing bytes so SLH-DSA raw public keys can never be mistaken
+	/// for legacy authorities.
 	pub fn from_raw_vec(bytes: &[u8]) -> Option<Self> {
+		codec::DecodeAll::decode_all(&mut &bytes[..]).ok()
+	}
+
+	/// Decode either a canonical SCALE-encoded authority or an untagged 32-byte
+	/// legacy key (used only at explicit legacy serde/chain-spec boundaries).
+	#[cfg(feature = "serde")]
+	fn from_serde_bytes(bytes: &[u8]) -> Option<Self> {
 		if bytes.len() == 32 {
 			Some(Self::Legacy(bytes.try_into().ok()?))
 		} else {
-			codec::DecodeAll::decode_all(&mut &bytes[..]).ok()
+			Self::from_raw_vec(bytes)
 		}
 	}
 }
@@ -316,6 +325,10 @@ impl ByteArray for PqAuthorityId {
 
 	fn from_slice(data: &[u8]) -> Result<Self, ()> {
 		Self::from_raw_vec(data).ok_or(())
+	}
+
+	fn to_raw_vec(&self) -> Vec<u8> {
+		self.encode()
 	}
 }
 
@@ -433,7 +446,7 @@ impl<'de> serde::Deserialize<'de> for PqAuthorityId {
 			fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
 				if let Some(encoded) = value.strip_prefix("0x") {
 					let bytes = hex::decode(encoded).map_err(E::custom)?;
-					return PqAuthorityId::from_raw_vec(&bytes)
+					return PqAuthorityId::from_serde_bytes(&bytes)
 						.ok_or_else(|| E::custom("invalid consensus authority"));
 				}
 				// FRAME benchmark presets retain legacy SS58 authorities. The
@@ -450,7 +463,7 @@ impl<'de> serde::Deserialize<'de> for PqAuthorityId {
 			}
 
 			fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-				PqAuthorityId::from_raw_vec(value)
+				PqAuthorityId::from_serde_bytes(value)
 					.ok_or_else(|| E::custom("invalid consensus authority"))
 			}
 

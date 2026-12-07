@@ -648,6 +648,29 @@ where
 			None
 		};
 
+		let pending_change_key = [
+			sp_core::hashing::twox_128(b"Grandpa"),
+			sp_core::hashing::twox_128(b"PendingChange"),
+		]
+		.concat();
+		if warp_sync_authority_set.is_none() {
+			if let sc_consensus::StateAction::ApplyChanges(
+				sc_consensus::StorageChanges::Import(ref imported_state),
+			) = block.state_action
+			{
+				let has_pending_change = imported_state.state.0.iter().any(|level| {
+					level.state_root.is_empty() &&
+						level.parent_storage_keys.is_empty() &&
+						level.key_values.iter().any(|(key, _)| key == &pending_change_key)
+				});
+				if has_pending_change {
+					return Err(ConsensusError::ClientImport(
+						"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active without a verified warp proof".into(),
+					));
+				}
+			}
+		}
+
 		// Force imported state finality.
 		block.finalized = true;
 		let import_result = (&*self.inner).import_block(block).await;
@@ -660,11 +683,6 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
-						let pending_change_key = [
-							sp_core::hashing::twox_128(b"Grandpa"),
-							sp_core::hashing::twox_128(b"PendingChange"),
-						]
-						.concat();
 						if self
 							.inner
 							.storage(hash, &sp_core::storage::StorageKey(pending_change_key))

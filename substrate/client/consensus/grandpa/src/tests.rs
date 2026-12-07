@@ -1018,6 +1018,72 @@ async fn state_import_uses_warp_verified_authority_set() {
 	assert_eq!(voter_set_state.last_completed_round().base, (target_hash, 1));
 }
 
+// Rejecting a non-warp state snapshot with an active Grandpa::PendingChange must fail before
+// importing or finalizing the block so a subsequent retry still initializes the voter (#7).
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn non_warp_snapshot_with_pending_change_rejects_before_finalizing() {
+	let runtime_authorities =
+		make_ids(&[Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie]);
+	let warp_authorities = make_ids(&[Ed25519Keyring::Dave, Ed25519Keyring::Eve]);
+	let warp_set_id = 9;
+
+	let mut source = GrandpaTestNet::new(TestApi::new(runtime_authorities.clone()), 0, 1);
+	let target_hash = source.peer(0).push_blocks(1, false)[0];
+	let source_client = source.peer(0).client().as_client();
+	let mut target_header = source_client.header(target_hash).unwrap().unwrap();
+	let mut key_values: Vec<(Vec<u8>, Vec<u8>)> = source_client
+		.storage_pairs(target_hash, None, None)
+		.unwrap()
+		.map(|(key, value)| (key.0, value.0))
+		.collect();
+	let pending_change_key = [
+		sp_core::hashing::twox_128(b"Grandpa"),
+		sp_core::hashing::twox_128(b"PendingChange"),
+	]
+	.concat();
+	key_values.push((pending_change_key, vec![1u8]));
+	target_header.state_root =
+		<sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(
+			key_values.clone(),
+			sp_runtime::StateVersion::V1,
+		);
+	let target_hash = target_header.hash();
+
+	let make_import = || {
+		let imported_state = ImportedState {
+			block: target_hash,
+			state: KeyValueStates::from([(Vec::new(), (key_values.clone(), Vec::new()))]),
+		};
+		let mut import =
+			BlockImportParams::new(BlockOrigin::NetworkInitialSync, target_header.clone());
+		import.state_action = StateAction::ApplyChanges(StorageChanges::Import(imported_state));
+		import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		import
+	};
+
+	let mut target = GrandpaTestNet::new(TestApi::new(runtime_authorities.clone()), 0, 1);
+	let target_peer_client = target.peer(0).client().clone();
+	let target_client = target_peer_client.as_client();
+	let (block_import, _, link) = target.make_block_import(target_peer_client);
+	let authority_set = link.lock().as_ref().unwrap().shared_authority_set().clone();
+
+	// Non-warp snapshot import must fail before touching local block/finality state.
+	let err = block_import.import_block(make_import()).await.unwrap_err();
+	assert!(err.to_string().contains("PendingChange"), "unexpected error: {err}");
+	assert_eq!(target_client.status(target_hash).unwrap(), sp_blockchain::BlockStatus::Unknown);
+	assert_eq!(target_client.info().finalized_number, 0);
+	assert_eq!(authority_set.inner().current(), (0, runtime_authorities.as_slice()));
+
+	// Retrying with a verified warp authority set must now import and initialize the new set.
+	authority_set.set_warp_sync_authority_set(target_hash, warp_set_id, warp_authorities.clone());
+	assert_matches!(
+		block_import.import_block(make_import()).await.unwrap(),
+		ImportResult::Imported(_)
+	);
+	assert_eq!(authority_set.inner().current(), (warp_set_id, warp_authorities.as_slice()));
+}
+
 #[tokio::test]
 async fn test_bad_justification() {
 	let peers_a = &[Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie];
@@ -2368,7 +2434,7 @@ async fn grandpa_environment_doesnt_send_equivocation_reports_for_itself() {
 
 	// if we set the equivocation offender to another id for which we don't have
 	// keys it should work
-	equivocation.identity = TryFrom::try_from(&[1; 32][..]).unwrap();
+	equivocation.identity = AuthorityId::from([1; 32]);
 	let equivocation_proof = sp_consensus_grandpa::Equivocation::Prevote(equivocation);
 	environment.report_equivocation(equivocation_proof).unwrap();
 }

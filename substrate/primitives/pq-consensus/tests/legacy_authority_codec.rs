@@ -54,7 +54,9 @@ fn standard_enum_scale_matches_derived_metadata() {
 fn finney_genesis_key_roundtrips_in_list() {
 	let raw =
 		hex::decode("57f8dc2f5ab09467896f47300f0424385e0621c4869aa60c02be9adcc98a0d1d").unwrap();
-	let key = PqAuthorityId::from_raw_vec(&raw).unwrap();
+	assert!(PqAuthorityId::from_raw_vec(&raw).is_none());
+	let key = PqAuthorityId::Legacy(raw.clone().try_into().unwrap());
+	assert_eq!(PqAuthorityId::from_raw_vec(&key.encode()).unwrap(), key);
 	assert_eq!(key.encode(), [vec![0u8], raw.clone()].concat());
 	assert_eq!(key.keystore_public_bytes().as_ref(), raw.as_slice());
 	let keys = vec![key.clone(), self::key(1)];

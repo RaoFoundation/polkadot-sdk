@@ -344,7 +344,8 @@ impl<Block: BlockT> VoterSetState<Block> {
 	}
 
 	/// Encode for aux DB persistence, preserving raw 32-byte IDs and 64-byte signatures
-	/// while all records are legacy and free of `HasVoted::LegacyYes` (#63).
+	/// while all records are classical (#63). Historical signature-bearing `HasVoted::LegacyYes`
+	/// records remain in the legacy signed format instead of being rewritten to the PQ codec.
 	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
 		#[derive(Encode)]
 		struct LegacySignedMessage<'a, Header: HeaderT> {
@@ -416,6 +417,44 @@ impl<Block: BlockT> VoterSetState<Block> {
 				let Some(encoded_cr) = encode_legacy_completed_rounds(completed_rounds) else {
 					return self.encode();
 				};
+				let has_legacy_yes =
+					current_rounds.values().any(|v| matches!(v, HasVoted::LegacyYes(_)));
+				if has_legacy_yes {
+					// Preserve legacy signed-vote wire layout when all live entries are
+					// classical barriers or unvoted rounds, avoiding a premature rewrite
+					// to the PQ format before PQ activation (#63).
+					if current_rounds.values().any(|v| matches!(v, HasVoted::Yes(_, _))) {
+						return self.encode();
+					}
+					let mut out = Vec::new();
+					out.push(0u8);
+					out.extend_from_slice(&encoded_cr);
+					codec::Compact(current_rounds.len() as u32).encode_to(&mut out);
+					for (round, has_voted) in current_rounds {
+						round.encode_to(&mut out);
+						match has_voted {
+							HasVoted::No => out.push(0u8),
+							HasVoted::LegacyYes(id) => {
+								let Some(raw_id) = id.legacy_bytes() else {
+									return self.encode();
+								};
+								out.push(1u8);
+								out.extend_from_slice(raw_id);
+								// Signed legacy Vote::Precommit(None, zero_prevote, zero_precommit).
+								out.push(2u8);
+								out.push(0u8);
+								Block::Hash::default().encode_to(&mut out);
+								NumberFor::<Block>::zero().encode_to(&mut out);
+								out.extend_from_slice(&[0u8; 64]);
+								Block::Hash::default().encode_to(&mut out);
+								NumberFor::<Block>::zero().encode_to(&mut out);
+								out.extend_from_slice(&[0u8; 64]);
+							},
+							HasVoted::Yes(_, _) => return self.encode(),
+						}
+					}
+					return out;
+				}
 				let mut out = Vec::new();
 				out.push(0u8);
 				out.extend_from_slice(&encoded_cr);

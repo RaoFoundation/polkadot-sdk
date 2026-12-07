@@ -30,10 +30,18 @@ fn pq_scheme(tag: u8) -> Option<ConsensusSchemeId> {
 
 /// Aura operations which support both fixed-size legacy keys and variable-size PQ keys.
 pub trait AuraConsensusPair: Send + Sync + Sized + 'static {
-	/// Authority identifier returned by the runtime.
+	/// Authority identifier used by the verifier and authoring worker.
 	type Public: Codec + Clone + Eq + Debug + Hash + Send + Sync + 'static;
+	/// Authority identifier carried on the legacy `AuraApi::authorities` runtime API.
+	type ApiAuthorityId: Codec + Debug;
 	/// Signature stored in the Aura seal digest.
 	type Signature: Codec + Clone + Eq + Debug + Send + Sync + 'static;
+
+	/// Convert a classical `AuraApi::authorities` entry into `Self::Public`.
+	fn from_api_authority(id: Self::ApiAuthorityId) -> Self::Public;
+
+	/// Decode an exact-length raw `AuraApi_authorities` payload from an older runtime.
+	fn decode_legacy_authorities(raw: &[u8]) -> Option<Vec<Self::Public>>;
 
 	/// Claim a slot when the expected authority is available locally.
 	fn claim_slot(
@@ -73,7 +81,16 @@ where
 	P::Signature: Codec + Debug + TryFrom<Vec<u8>>,
 {
 	type Public = <P as Pair>::Public;
+	type ApiAuthorityId = <P as Pair>::Public;
 	type Signature = <P as Pair>::Signature;
+
+	fn from_api_authority(id: Self::ApiAuthorityId) -> Self::Public {
+		id
+	}
+
+	fn decode_legacy_authorities(raw: &[u8]) -> Option<Vec<Self::Public>> {
+		codec::DecodeAll::decode_all(&mut &raw[..]).ok()
+	}
 
 	fn claim_slot(
 		slot: Slot,
@@ -311,7 +328,16 @@ pub struct PqAuraPair;
 
 impl AuraConsensusPair for PqAuraPair {
 	type Public = PqAuthorityId;
+	type ApiAuthorityId = sp_consensus_aura::sr25519::AuthorityId;
 	type Signature = AuraSeal;
+
+	fn from_api_authority(id: Self::ApiAuthorityId) -> Self::Public {
+		PqAuthorityId::Legacy(id.into_inner().0)
+	}
+
+	fn decode_legacy_authorities(raw: &[u8]) -> Option<Vec<Self::Public>> {
+		PqAuthorityId::decode_legacy_authorities(raw)
+	}
 
 	fn claim_slot(
 		slot: Slot,
