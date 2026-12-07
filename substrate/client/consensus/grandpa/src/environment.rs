@@ -623,17 +623,36 @@ where
 			None => best_block_hash,
 		};
 
-		// generate key ownership proof at that block
-		let key_owner_proof = match self
-			.client
-			.runtime_api()
-			.generate_key_ownership_proof(
-				current_set_latest_hash,
-				authority_set.set_id,
-				equivocation.offender().clone(),
-			)
-			.map_err(Error::RuntimeApi)?
-		{
+		// generate key ownership proof at that block, adapting to v3 vs v4 GrandpaApi
+		let ownership_api = self.client.runtime_api();
+		let has_v4_ownership = ownership_api
+			.has_api_with::<dyn GrandpaApi<Block, Id>, _>(current_set_latest_hash, |v| v >= 4)
+			.map_err(Error::RuntimeApi)?;
+		let key_owner_proof = if has_v4_ownership {
+			ownership_api
+				.generate_key_ownership_proof_v4(
+					current_set_latest_hash,
+					authority_set.set_id,
+					equivocation.offender().clone(),
+				)
+				.map_err(Error::RuntimeApi)?
+		} else {
+			let Some(legacy_offender) = equivocation.offender().as_legacy_ed25519() else {
+				debug!(
+					target: LOG_TARGET,
+					"Skipping equivocation report on v3 runtime for non-Ed25519 offender."
+				);
+				return Ok(())
+			};
+			ownership_api
+				.generate_key_ownership_proof(
+					current_set_latest_hash,
+					authority_set.set_id,
+					legacy_offender,
+				)
+				.map_err(Error::RuntimeApi)?
+		};
+		let key_owner_proof = match key_owner_proof {
 			Some(proof) => proof,
 			None => {
 				debug!(
@@ -645,21 +664,66 @@ where
 		};
 
 		// submit equivocation report at **best** block
-		let equivocation_proof = EquivocationProof::new(authority_set.set_id, equivocation);
-
 		let mut runtime_api = self.client.runtime_api();
+		let has_v4_submit = runtime_api
+			.has_api_with::<dyn GrandpaApi<Block, Id>, _>(best_block_hash, |v| v >= 4)
+			.map_err(Error::RuntimeApi)?;
 
 		runtime_api.register_extension(
 			self.offchain_tx_pool_factory.offchain_transaction_pool(best_block_hash),
 		);
 
-		runtime_api
-			.submit_report_equivocation_unsigned_extrinsic(
-				best_block_hash,
-				equivocation_proof,
-				key_owner_proof,
-			)
-			.map_err(Error::RuntimeApi)?;
+		if has_v4_submit {
+			let equivocation_proof = EquivocationProof::new(authority_set.set_id, equivocation);
+			runtime_api
+				.submit_report_equivocation_unsigned_extrinsic_v4(
+					best_block_hash,
+					equivocation_proof,
+					key_owner_proof,
+				)
+				.map_err(Error::RuntimeApi)?;
+		} else {
+			let legacy_eq = match equivocation {
+				sp_consensus_grandpa::Equivocation::Prevote(eq) => {
+					let (Some(identity), Some(sig1), Some(sig2)) = (
+						eq.identity.as_legacy_ed25519(),
+						Id::as_legacy_ed25519_sig(&eq.first.1),
+						Id::as_legacy_ed25519_sig(&eq.second.1),
+					) else {
+						return Ok(())
+					};
+					sp_consensus_grandpa::Equivocation::Prevote(finality_grandpa::Equivocation {
+						round_number: eq.round_number,
+						identity,
+						first: (eq.first.0, sig1),
+						second: (eq.second.0, sig2),
+					})
+				},
+				sp_consensus_grandpa::Equivocation::Precommit(eq) => {
+					let (Some(identity), Some(sig1), Some(sig2)) = (
+						eq.identity.as_legacy_ed25519(),
+						Id::as_legacy_ed25519_sig(&eq.first.1),
+						Id::as_legacy_ed25519_sig(&eq.second.1),
+					) else {
+						return Ok(())
+					};
+					sp_consensus_grandpa::Equivocation::Precommit(finality_grandpa::Equivocation {
+						round_number: eq.round_number,
+						identity,
+						first: (eq.first.0, sig1),
+						second: (eq.second.0, sig2),
+					})
+				},
+			};
+			let legacy_proof = EquivocationProof::new(authority_set.set_id, legacy_eq);
+			runtime_api
+				.submit_report_equivocation_unsigned_extrinsic(
+					best_block_hash,
+					legacy_proof,
+					key_owner_proof,
+				)
+				.map_err(Error::RuntimeApi)?;
+		}
 
 		Ok(())
 	}

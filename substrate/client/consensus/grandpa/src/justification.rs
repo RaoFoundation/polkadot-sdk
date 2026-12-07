@@ -72,29 +72,70 @@ impl<Block: BlockT, Id: GrandpaAuthorityId>
 	}
 }
 
-/// Upper bounds on decoded GRANDPA justification vectors to prevent amplification DoS.
-const MAX_JUSTIFICATION_PRECOMMITS: usize = 1024;
-const MAX_JUSTIFICATION_ANCESTRIES: usize = 4096;
-const MAX_JUSTIFICATION_DECODED_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bounds on decoded GRANDPA justification vectors to prevent amplification DoS while
+/// supporting large authority sets (up to 100,000 equal voters) and multi-block ancestry proofs.
+pub(crate) const MAX_GRANDPA_VOTES: usize = 100_000;
+pub(crate) const MAX_JUSTIFICATION_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
-fn decode_bounded_vec<T: Decode>(
-	input: &mut &[u8],
-	max_items: usize,
-	max_bytes: usize,
-) -> Result<Vec<T>, codec::Error> {
-	let len = codec::Compact::<u32>::decode(input)?.0 as usize;
-	if len > max_items || len.saturating_mul(core::mem::size_of::<T>()) > max_bytes {
-		return Err("justification vector exceeds bounded limit".into())
-	}
-	let mut items = Vec::with_capacity(len.min(64));
-	for _ in 0..len {
-		items.push(T::decode(input)?);
-	}
-	Ok(items)
+/// Allocation-tracking SCALE [`codec::Input`] that bounds total wire bytes and decoded vector
+/// element footprint across an entire proof (including nested headers, digests, and fragments).
+pub(crate) struct BoundedInput<'a> {
+	slice: &'a [u8],
+	remaining_mem: usize,
 }
 
-pub(crate) fn decode_bounded_justification_from_reader<Block: BlockT, TId: GrandpaAuthorityId>(
-	input: &mut &[u8],
+impl<'a> BoundedInput<'a> {
+	pub(crate) fn new(slice: &'a [u8], max_mem: usize) -> Self {
+		Self { slice, remaining_mem: max_mem }
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.slice.is_empty()
+	}
+
+	pub(crate) fn charge_mem(&mut self, bytes: usize) -> Result<(), codec::Error> {
+		self.remaining_mem = self
+			.remaining_mem
+			.checked_sub(bytes)
+			.ok_or_else(|| codec::Error::from("decoded GRANDPA proof exceeds memory budget"))?;
+		Ok(())
+	}
+
+	pub(crate) fn decode_vec<T: Decode>(
+		&mut self,
+		max_items: usize,
+	) -> Result<Vec<T>, codec::Error> {
+		let len = codec::Compact::<u32>::decode(self)?.0 as usize;
+		if len > max_items {
+			return Err("decoded GRANDPA vector exceeds item limit".into())
+		}
+		self.charge_mem(len.saturating_mul(core::mem::size_of::<T>()))?;
+		let mut items = Vec::with_capacity(len.min(64));
+		for _ in 0..len {
+			items.push(T::decode(self)?);
+		}
+		Ok(items)
+	}
+}
+
+impl codec::Input for BoundedInput<'_> {
+	fn remaining_len(&mut self) -> Result<Option<usize>, codec::Error> {
+		Ok(Some(self.slice.len()))
+	}
+
+	fn read(&mut self, into: &mut [u8]) -> Result<(), codec::Error> {
+		self.charge_mem(into.len())?;
+		self.slice.read(into)
+	}
+
+	fn read_byte(&mut self) -> Result<u8, codec::Error> {
+		self.charge_mem(1)?;
+		self.slice.read_byte()
+	}
+}
+
+pub(crate) fn decode_bounded_justification_from_input<Block: BlockT, TId: GrandpaAuthorityId>(
+	input: &mut BoundedInput<'_>,
 ) -> Result<GrandpaJustification<Block, TId>, codec::Error> {
 	let round = u64::decode(input)?;
 	let target_hash = Block::Hash::decode(input)?;
@@ -106,9 +147,8 @@ pub(crate) fn decode_bounded_justification_from_reader<Block: BlockT, TId: Grand
 			TId::GrandpaSignature,
 			TId,
 		>,
-	> = decode_bounded_vec(input, MAX_JUSTIFICATION_PRECOMMITS, MAX_JUSTIFICATION_DECODED_BYTES)?;
-	let votes_ancestries: Vec<Block::Header> =
-		decode_bounded_vec(input, MAX_JUSTIFICATION_ANCESTRIES, MAX_JUSTIFICATION_DECODED_BYTES)?;
+	> = input.decode_vec(MAX_GRANDPA_VOTES)?;
+	let votes_ancestries: Vec<Block::Header> = input.decode_vec(usize::MAX)?;
 	Ok(sp_consensus_grandpa::GrandpaJustification {
 		round,
 		commit: finality_grandpa::Commit { target_hash, target_number, precommits },
@@ -120,8 +160,8 @@ pub(crate) fn decode_bounded_justification_from_reader<Block: BlockT, TId: Grand
 fn decode_bounded_justification<Block: BlockT, TId: GrandpaAuthorityId>(
 	encoded: &[u8],
 ) -> Result<GrandpaJustification<Block, TId>, codec::Error> {
-	let mut input = encoded;
-	let justification = decode_bounded_justification_from_reader::<Block, TId>(&mut input)?;
+	let mut input = BoundedInput::new(encoded, MAX_JUSTIFICATION_DECODED_BYTES);
+	let justification = decode_bounded_justification_from_input::<Block, TId>(&mut input)?;
 	if !input.is_empty() {
 		return Err("trailing bytes after justification".into())
 	}
@@ -134,7 +174,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> GrandpaJustification<Block, Id> {
 		legacy: GrandpaJustification<Block, AuthorityId>,
 	) -> Option<Self> {
 		let precommit_count = legacy.justification.commit.precommits.len();
-		if precommit_count > MAX_JUSTIFICATION_PRECOMMITS ||
+		if precommit_count > MAX_GRANDPA_VOTES ||
 			precommit_count.saturating_mul(core::mem::size_of::<
 				finality_grandpa::SignedPrecommit<
 					Block::Hash,
@@ -301,7 +341,35 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> GrandpaJustification<Block, Id> {
 			}
 		}
 
-		Ok(sp_consensus_grandpa::GrandpaJustification { round, commit, votes_ancestries }.into())
+		let justification: Self =
+			sp_consensus_grandpa::GrandpaJustification { round, commit, votes_ancestries }.into();
+		let precommits_mem = justification.justification.commit.precommits.len().saturating_mul(
+			core::mem::size_of::<
+				finality_grandpa::SignedPrecommit<
+					Block::Hash,
+					NumberFor<Block>,
+					Id::GrandpaSignature,
+					Id,
+				>,
+			>(),
+		);
+		let ancestries_mem = justification
+			.justification
+			.votes_ancestries
+			.len()
+			.saturating_mul(core::mem::size_of::<Block::Header>());
+		let total_mem = justification
+			.encoded_size()
+			.saturating_add(precommits_mem)
+			.saturating_add(ancestries_mem);
+		if justification.justification.commit.precommits.len() > MAX_GRANDPA_VOTES ||
+			total_mem > MAX_JUSTIFICATION_DECODED_BYTES
+		{
+			return Err(Error::Client(ClientError::BadJustification(
+				"generated justification exceeds bounded memory limit".to_string(),
+			)))
+		}
+		Ok(justification)
 	}
 
 	/// Decode a GRANDPA justification and validate the commit and the votes'

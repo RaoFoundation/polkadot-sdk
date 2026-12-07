@@ -1305,9 +1305,14 @@ fn local_authority_id<Id: GrandpaAuthorityId>(
 		voters
 			.iter()
 			.find(|(p, _)| {
-				let lookup_key =
-					if Id::IS_LEGACY_ED25519 { p.raw_public_bytes().to_vec() } else { p.encode() };
-				keystore.has_keys(&[(lookup_key, Id::KEY_TYPE)])
+				if Id::IS_LEGACY_ED25519 {
+					keystore.has_keys(&[(p.raw_public_bytes().to_vec(), Id::KEY_TYPE)])
+				} else {
+					keystore.has_keys(&[(p.encode(), Id::KEY_TYPE)]) ||
+						p.as_legacy_ed25519().is_some_and(|ed| {
+							keystore.has_keys(&[(ed.raw_public_bytes().to_vec(), Id::KEY_TYPE)])
+						})
+				}
 			})
 			.map(|(p, _)| p.clone())
 	})

@@ -610,31 +610,36 @@ sp_api::decl_runtime_apis! {
 		/// is finalized by the authorities from block B-1.
 		fn grandpa_authorities_v4() -> AuthorityList<Id>;
 
-		/// Submits an unsigned extrinsic to report an equivocation. The caller
-		/// must provide the equivocation proof and a key ownership proof
-		/// (should be obtained using `generate_key_ownership_proof`). The
-		/// extrinsic will be unsigned and should only be accepted for local
-		/// authorship (not to be broadcast to the network). This method returns
-		/// `None` when creation of the extrinsic fails, e.g. if equivocation
-		/// reporting is disabled for the given runtime (i.e. this method is
-		/// hardcoded to return `None`). Only useful in an offchain context.
+		/// Legacy v3 untagged Ed25519 equivocation report submission.
 		fn submit_report_equivocation_unsigned_extrinsic(
-			equivocation_proof: EquivocationProof<Block::Hash, NumberFor<Block>, Id::GrandpaSignature, Id>,
+			equivocation_proof: EquivocationProof<
+				Block::Hash,
+				NumberFor<Block>,
+				AuthoritySignature,
+				AuthorityId,
+			>,
 			key_owner_proof: OpaqueKeyOwnershipProof,
 		) -> Option<()>;
 
-		/// Generates a proof of key ownership for the given authority in the
-		/// given set. An example usage of this module is coupled with the
-		/// session historical module to prove that a given authority key is
-		/// tied to a given staking identity during a specific session. Proofs
-		/// of key ownership are necessary for submitting equivocation reports.
-		/// NOTE: even though the API takes a `set_id` as parameter the current
-		/// implementations ignore this parameter and instead rely on this
-		/// method being called at the correct block height, i.e. any point at
-		/// which the given set id is live on-chain. Future implementations will
-		/// instead use indexed data through an offchain worker, not requiring
-		/// older states to be available.
+		/// Parameterized v4+ equivocation report submission.
+		fn submit_report_equivocation_unsigned_extrinsic_v4(
+			equivocation_proof: EquivocationProof<
+				Block::Hash,
+				NumberFor<Block>,
+				Id::GrandpaSignature,
+				Id,
+			>,
+			key_owner_proof: OpaqueKeyOwnershipProof,
+		) -> Option<()>;
+
+		/// Legacy v3 untagged Ed25519 key ownership proof generation.
 		fn generate_key_ownership_proof(
+			set_id: SetId,
+			authority_id: AuthorityId,
+		) -> Option<OpaqueKeyOwnershipProof>;
+
+		/// Parameterized v4+ key ownership proof generation.
+		fn generate_key_ownership_proof_v4(
 			set_id: SetId,
 			authority_id: Id,
 		) -> Option<OpaqueKeyOwnershipProof>;

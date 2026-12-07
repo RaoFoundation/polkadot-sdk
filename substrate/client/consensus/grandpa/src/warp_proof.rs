@@ -62,6 +62,8 @@ pub enum Error {
 
 /// The maximum size in bytes of the `WarpSyncProof`.
 pub(super) const MAX_WARP_SYNC_PROOF_SIZE: usize = 8 * 1024 * 1024;
+/// The maximum number of fragments in a single `WarpSyncProof` response.
+pub(super) const MAX_WARP_SYNC_PROOF_FRAGMENTS: usize = 1024;
 
 /// A proof of an authority set change.
 #[derive(Decode, Encode, Debug)]
@@ -140,20 +142,23 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
 	/// Decode a warp sync proof with bounded fragment and justification decoding, falling back to
 	/// legacy Ed25519 format when appropriate.
 	pub fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
-		const MAX_WARP_FRAGMENTS: usize = 1024;
+		const MAX_WARP_DECODED_BYTES: usize = 32 * 1024 * 1024;
 		fn decode_bounded_warp<Block: BlockT, TId: GrandpaAuthorityId>(
 			bytes: &[u8],
 		) -> Result<WarpSyncProof<Block, TId>, codec::Error> {
-			let mut input = bytes;
+			let mut input = crate::justification::BoundedInput::new(bytes, MAX_WARP_DECODED_BYTES);
 			let len = codec::Compact::<u32>::decode(&mut input)?.0 as usize;
-			if len > MAX_WARP_FRAGMENTS {
+			if len > MAX_WARP_SYNC_PROOF_FRAGMENTS {
 				return Err("warp sync proof exceeds maximum fragment count".into())
 			}
+			input.charge_mem(
+				len.saturating_mul(core::mem::size_of::<WarpSyncFragment<Block, TId>>()),
+			)?;
 			let mut proofs = Vec::with_capacity(len.min(64));
 			for _ in 0..len {
 				let header = Block::Header::decode(&mut input)?;
 				let justification =
-					crate::justification::decode_bounded_justification_from_reader::<Block, TId>(
+					crate::justification::decode_bounded_justification_from_input::<Block, TId>(
 						&mut input,
 					)?;
 				proofs.push(WarpSyncFragment { header, justification });
@@ -200,6 +205,9 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
 	where
 		Blockchain: BlockchainBackend<Block>,
 	{
+		if proofs.len() >= MAX_WARP_SYNC_PROOF_FRAGMENTS {
+			return Ok(false)
+		}
 		let justification = blockchain
 			.justifications(header.hash())?
 			.and_then(|just| just.into_justification(GRANDPA_ENGINE_ID))
@@ -358,10 +366,13 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
 
 				let proof = WarpSyncFragment { header, justification: latest_justification };
 
-				// Check for the limit. We remove some bytes from the maximum size, because we're
-				// only counting the size of the `WarpSyncFragment`s. The extra margin is here
-				// to leave room for rest of the data (the size of the `Vec` and the boolean).
-				if proofs_encoded_len + proof.encoded_size() >= MAX_WARP_SYNC_PROOF_SIZE - 50 {
+				// Check for both the fragment-count and byte-size limits. We remove some bytes
+				// from the maximum size, because we're only counting the size of the
+				// `WarpSyncFragment`s. The extra margin is here to leave room for rest of the
+				// data (the size of the `Vec` and the boolean).
+				if proofs.len() >= MAX_WARP_SYNC_PROOF_FRAGMENTS ||
+					proofs_encoded_len + proof.encoded_size() >= MAX_WARP_SYNC_PROOF_SIZE - 50
+				{
 					false
 				} else {
 					proofs.push(proof);
@@ -374,6 +385,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
 
 		let final_outcome = WarpSyncProof { proofs, is_finished };
 		debug_assert!(final_outcome.encoded_size() <= MAX_WARP_SYNC_PROOF_SIZE);
+		debug_assert!(final_outcome.proofs.len() <= MAX_WARP_SYNC_PROOF_FRAGMENTS);
 		Ok(final_outcome)
 	}
 

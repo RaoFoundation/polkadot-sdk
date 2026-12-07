@@ -344,34 +344,20 @@ pub(crate) enum GossipMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityI
 	CatchUp(FullCatchUpMessage<Block, Id>),
 }
 
-/// Upper bounds on decoded gossip vote vectors to prevent memory amplification DoS before
-/// voter-set validation runs.
-const MAX_GOSSIP_VOTES: usize = 1024;
-const MAX_GOSSIP_DECODED_BYTES: usize = 2 * 1024 * 1024;
-
-fn decode_bounded_gossip_vec<T: Decode>(
-	input: &mut &[u8],
-	max_items: usize,
-	max_bytes: usize,
-) -> Result<Vec<T>, codec::Error> {
-	let len = codec::Compact::<u32>::decode(input)?.0 as usize;
-	if len > max_items || len.saturating_mul(core::mem::size_of::<T>()) > max_bytes {
-		return Err("gossip vector exceeds bounded limit".into())
-	}
-	let mut items = Vec::with_capacity(len.min(64));
-	for _ in 0..len {
-		items.push(T::decode(input)?);
-	}
-	Ok(items)
-}
+/// Upper bounds on decoded gossip messages to prevent memory amplification DoS before
+/// voter-set validation runs, while supporting large authority sets (up to 100,000 voters).
+const MAX_GOSSIP_DECODED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GOSSIP_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 
 fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
 	bytes: &[u8],
 ) -> Result<GossipMessage<Block, TId>, codec::Error> {
-	if bytes.len() > 1024 * 1024 {
-		return Err("gossip message exceeds 1 MiB limit".into())
+	use crate::justification::{BoundedInput, MAX_GRANDPA_VOTES};
+
+	if bytes.len() > MAX_GOSSIP_NOTIFICATION_BYTES {
+		return Err("gossip message exceeds 4 MiB notification limit".into())
 	}
-	let mut input = bytes;
+	let mut input = BoundedInput::new(bytes, MAX_GOSSIP_DECODED_BYTES);
 	let tag = u8::decode(&mut input)?;
 	let msg = match tag {
 		0 => GossipMessage::Vote(VoteMessage::<Block, TId>::decode(&mut input)?),
@@ -381,9 +367,9 @@ fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
 			let target_hash = Block::Hash::decode(&mut input)?;
 			let target_number = NumberFor::<Block>::decode(&mut input)?;
 			let precommits: Vec<finality_grandpa::Precommit<Block::Hash, NumberFor<Block>>> =
-				decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+				input.decode_vec(MAX_GRANDPA_VOTES)?;
 			let auth_data: Vec<(TId::GrandpaSignature, TId)> =
-				decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+				input.decode_vec(MAX_GRANDPA_VOTES)?;
 			if precommits.len() != auth_data.len() {
 				return Err("commit precommits/auth_data length mismatch".into())
 			}
@@ -412,7 +398,7 @@ fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
 					TId::GrandpaSignature,
 					TId,
 				>,
-			> = decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			> = input.decode_vec(MAX_GRANDPA_VOTES)?;
 			let precommits: Vec<
 				finality_grandpa::SignedPrecommit<
 					Block::Hash,
@@ -420,7 +406,7 @@ fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
 					TId::GrandpaSignature,
 					TId,
 				>,
-			> = decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			> = input.decode_vec(MAX_GRANDPA_VOTES)?;
 			let base_hash = Block::Hash::decode(&mut input)?;
 			let base_number = NumberFor::<Block>::decode(&mut input)?;
 			GossipMessage::CatchUp(FullCatchUpMessage {

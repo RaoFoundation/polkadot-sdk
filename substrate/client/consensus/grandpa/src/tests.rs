@@ -201,7 +201,21 @@ sp_api::mock_impl_runtime_apis! {
 			None
 		}
 
+		fn submit_report_equivocation_unsigned_extrinsic_v4(
+			_equivocation_proof: EquivocationProof<Hash, BlockNumber>,
+			_key_owner_proof: OpaqueKeyOwnershipProof,
+		) -> Option<()> {
+			None
+		}
+
 		fn generate_key_ownership_proof(
+			_set_id: SetId,
+			_authority_id: AuthorityId,
+		) -> Option<OpaqueKeyOwnershipProof> {
+			None
+		}
+
+		fn generate_key_ownership_proof_v4(
 			_set_id: SetId,
 			_authority_id: AuthorityId,
 		) -> Option<OpaqueKeyOwnershipProof> {
@@ -2875,8 +2889,50 @@ mod generic_authority_id_tests {
 		0u64.encode_to(&mut bogus_commit); // set_id
 		hash2.encode_to(&mut bogus_commit); // target_hash
 		2u64.encode_to(&mut bogus_commit); // target_number
-		codec::Compact(2000u32).encode_to(&mut bogus_commit); // > MAX_GOSSIP_VOTES
+		codec::Compact(200_000u32).encode_to(&mut bogus_commit); // > MAX_GRANDPA_VOTES
 		assert!(GossipMessage::<Block, TestHybridId>::decode_maybe_legacy(&bogus_commit).is_err());
+
+		// 5b. Valid > 1,024-vote quorum justification (e.g., 1,536-voter set requiring 1,025 votes)
+		//     must decode cleanly without tripping an artificial 1,024 cap.
+		let large_precommits: Vec<_> = (0..1025)
+			.map(|_| finality_grandpa::SignedPrecommit {
+				precommit: finality_grandpa::Precommit {
+					target_hash: hash2,
+					target_number: 2,
+				},
+				signature: AuthoritySignature::from(sp_core::ed25519::Signature::from_raw([7u8; 64])),
+				id: alice_legacy.clone(),
+			})
+			.collect();
+		let large_just: GrandpaJustification<Block, AuthorityId> =
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: hash2,
+					target_number: 2,
+					precommits: large_precommits,
+				},
+				votes_ancestries: vec![],
+			}
+			.into();
+		let large_decoded =
+			GrandpaJustification::<Block, TestHybridId>::decode_maybe_legacy(&large_just.encode())
+				.expect("1,025-vote quorum justification must decode");
+		assert_eq!(large_decoded.justification.commit.precommits.len(), 1025);
+
+		// 5c. Allocation-tracking BoundedInput rejects nested header digest allocations exceeding budget.
+		let mut big_header = client.header(hash2).unwrap().unwrap();
+		big_header.digest.push(sp_runtime::DigestItem::Other(vec![0xAAu8; 4096]));
+		let big_encoded = big_header.encode();
+		let mut small_budget = crate::justification::BoundedInput::new(&big_encoded, 1024);
+		assert!(<Block as BlockT>::Header::decode(&mut small_budget).is_err());
+
+		// 5d. Tagged Ed25519 authority discovers ordinary raw 32-byte key in stock keystore.
+		let stock_ks: KeystorePtr = Arc::new(MemoryKeystore::new());
+		let raw_ed = stock_ks.ed25519_generate_new(KEY_TYPE, None).unwrap();
+		let tagged_ed = TestHybridId::Ed25519(AuthorityId::from(raw_ed));
+		let voters = finality_grandpa::voter_set::VoterSet::new([(tagged_ed.clone(), 1)]).unwrap();
+		assert_eq!(crate::local_authority_id(&voters, Some(&stock_ks)), Some(tagged_ed));
 
 		// 6. Verify WarpSyncProof across Ed25519 (set 0) -> CustomPq (set 1) via NetworkProvider::verify_encoded!
 		let provider = NetworkProvider::<Block, _, TestHybridId>::new(

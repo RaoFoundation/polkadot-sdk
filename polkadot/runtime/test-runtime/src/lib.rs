@@ -1252,7 +1252,24 @@ sp_api::impl_runtime_apis! {
 			None
 		}
 
+		fn submit_report_equivocation_unsigned_extrinsic_v4(
+			_equivocation_proof: fg_primitives::EquivocationProof<
+				<Block as BlockT>::Hash,
+				sp_runtime::traits::NumberFor<Block>,
+			>,
+			_key_owner_proof: fg_primitives::OpaqueKeyOwnershipProof,
+		) -> Option<()> {
+			None
+		}
+
 		fn generate_key_ownership_proof(
+			_set_id: fg_primitives::SetId,
+			_authority_id: fg_primitives::AuthorityId,
+		) -> Option<fg_primitives::OpaqueKeyOwnershipProof> {
+			None
+		}
+
+		fn generate_key_ownership_proof_v4(
 			_set_id: fg_primitives::SetId,
 			_authority_id: fg_primitives::AuthorityId,
 		) -> Option<fg_primitives::OpaqueKeyOwnershipProof> {
