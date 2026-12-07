@@ -31,7 +31,10 @@ sp-core = { workspace = true, default-features = false }
 sp-io = { default-features = true, workspace = true }
 
 [features]
-default = ["std"]
+default = ["session-keys", "std"]
+# Ordinary session-based runtimes retain stock integration. Variable-size PQ
+# authorities use explicit AdminUtils dispatch instead of RuntimeAppPublic.
+session-keys = []
 std = [
 	"codec/std",
 	"frame-support/std",

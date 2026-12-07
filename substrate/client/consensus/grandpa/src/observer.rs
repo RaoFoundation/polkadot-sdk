@@ -178,6 +178,7 @@ where
 	SC: SelectChain<Block>,
 	NumberFor<Block>: BlockNumberOps,
 	Client: ClientForGrandpa<Block, BE> + 'static,
+	Client::Api: sp_api::ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 {
 	let LinkHalf {
 		client,
@@ -235,6 +236,7 @@ where
 	B: BlockT,
 	BE: Backend<B> + 'static,
 	Client: ClientForGrandpa<B, BE> + 'static,
+	Client::Api: sp_api::ApiExt<B> + sp_consensus_grandpa::PqGrandpaConsensusApi<B>,
 	Network: NetworkT<B>,
 	Syncing: SyncingT<B>,
 	NumberFor<B>: BlockNumberOps,
@@ -359,6 +361,7 @@ where
 	B: BlockT,
 	BE: Backend<B> + Unpin + 'static,
 	C: ClientForGrandpa<B, BE> + 'static,
+	C::Api: sp_api::ApiExt<B> + sp_consensus_grandpa::PqGrandpaConsensusApi<B>,
 	N: NetworkT<B>,
 	S: SyncingT<B>,
 	NumberFor<B>: BlockNumberOps,

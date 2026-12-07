@@ -40,7 +40,8 @@ use sp_runtime::{
 pub use sc_consensus_slots::check_equivocation;
 
 use super::{
-	AuraApi, AuthorityId, CompatibilityMode, CompatibleDigestItem, SlotDuration, LOG_TARGET,
+	AuraApi, AuraConsensusPair, AuraScheme, AuthorityId, CompatibilityMode, CompatibleDigestItem,
+	SlotDuration, LOG_TARGET,
 };
 
 /// Get the slot duration for Aura by reading from a runtime API at the best block's state.
@@ -66,7 +67,10 @@ where
 }
 
 /// Get the slot author for given block along with authorities.
-pub fn slot_author<P: Pair>(slot: Slot, authorities: &[AuthorityId<P>]) -> Option<&AuthorityId<P>> {
+pub fn slot_author<P: AuraConsensusPair>(
+	slot: Slot,
+	authorities: &[AuthorityId<P>],
+) -> Option<&AuthorityId<P>> {
 	if authorities.is_empty() {
 		return None
 	}
@@ -88,26 +92,19 @@ pub fn slot_author<P: Pair>(slot: Slot, authorities: &[AuthorityId<P>]) -> Optio
 ///
 /// This returns `None` if the slot author is not locally controlled, and `Some` if it is,
 /// with the public key of the slot author.
-pub async fn claim_slot<P: Pair>(
+pub async fn claim_slot<P: AuraConsensusPair>(
 	slot: Slot,
 	authorities: &[AuthorityId<P>],
 	keystore: &KeystorePtr,
 ) -> Option<P::Public> {
-	let expected_author = slot_author::<P>(slot, authorities);
-	expected_author.and_then(|p| {
-		if keystore.has_keys(&[(p.to_raw_vec(), sp_application_crypto::key_types::AURA)]) {
-			Some(p.clone())
-		} else {
-			None
-		}
-	})
+	P::claim_slot(slot, AuraScheme::Legacy, authorities, keystore)
 }
 
 /// Produce the pre-runtime digest containing the slot info.
 ///
 /// This is intended to be put into the block header prior to runtime execution,
 /// so the runtime can read the slot in this way.
-pub fn pre_digest<P: Pair>(slot: Slot) -> sp_runtime::DigestItem
+pub fn pre_digest<P: AuraConsensusPair>(slot: Slot) -> sp_runtime::DigestItem
 where
 	P::Signature: Codec,
 {
@@ -119,7 +116,7 @@ where
 /// Note that after this is added to a block header, the hash of the block will change.
 pub fn seal<Hash, P>(
 	header_hash: &Hash,
-	public: &P::Public,
+	public: &<P as Pair>::Public,
 	keystore: &KeystorePtr,
 ) -> Result<sp_runtime::DigestItem, ConsensusError>
 where
@@ -130,8 +127,8 @@ where
 {
 	let signature = keystore
 		.sign_with(
-			<AuthorityId<P> as AppCrypto>::ID,
-			<AuthorityId<P> as AppCrypto>::CRYPTO_ID,
+			<<P as Pair>::Public as AppCrypto>::ID,
+			<<P as Pair>::Public as AppCrypto>::CRYPTO_ID,
 			public.as_slice(),
 			header_hash.as_ref(),
 		)
@@ -285,10 +282,11 @@ pub enum SealVerificationError<Header> {
 /// for that purpose.
 ///
 /// This digest item will always return `Some` when used with `as_aura_seal`.
-pub fn check_header_slot_and_seal<B: BlockT, P: Pair>(
+pub fn check_header_slot_and_seal<B: BlockT, P: AuraConsensusPair>(
 	slot_now: Slot,
 	mut header: B::Header,
 	authorities: &[AuthorityId<P>],
+	scheme: AuraScheme,
 ) -> Result<(B::Header, Slot, DigestItem), SealVerificationError<B::Header>>
 where
 	P::Signature: Codec,
@@ -312,7 +310,7 @@ where
 
 		let pre_hash = header.hash();
 
-		if P::verify(&sig, pre_hash.as_ref(), expected_author) {
+		if P::verify_scheme(&sig, scheme, pre_hash.as_ref(), expected_author) {
 			Ok((header, slot, seal))
 		} else {
 			Err(SealVerificationError::BadSignature)

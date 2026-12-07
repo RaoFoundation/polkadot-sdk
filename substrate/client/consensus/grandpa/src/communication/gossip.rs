@@ -100,7 +100,10 @@ use sp_consensus_grandpa::AuthorityId;
 use sp_runtime::traits::{Block as BlockT, NumberFor, Zero};
 
 use super::{benefit, cost, Round, SetId, NEIGHBOR_REBROADCAST_PERIOD};
-use crate::{environment, CatchUp, CompactCommit, SignedMessage, LOG_TARGET};
+use crate::{
+	authorities::PqGrandpaActivation, environment, CatchUp, CompactCommit, SignedMessage,
+	LOG_TARGET,
+};
 
 use std::{
 	collections::{HashSet, VecDeque},
@@ -342,6 +345,217 @@ pub(super) enum GossipMessage<Block: BlockT> {
 	CatchUpRequest(CatchUpRequestMessage),
 	/// Grandpa catch up message with round and set info. Not repropagated.
 	CatchUp(FullCatchUpMessage<Block>),
+}
+
+impl<Block: BlockT> GossipMessage<Block> {
+	/// Decode legacy global gossip without interpreting raw IDs as PQ scheme tags.
+	/// Current encoding and all other variants always use the normal decoder.
+	pub(super) fn decode_with_legacy(
+		bytes: &[u8],
+		pq_grandpa_from_set_id: PqGrandpaActivation,
+	) -> Result<Self, codec::Error> {
+		if let Ok(message) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(message)
+		}
+		let mut input = bytes;
+		let variant = u8::decode(&mut input)?;
+		let (round, set_id) = match variant {
+			1 => {
+				let round = Round::decode(&mut input)?;
+				(round, SetId::decode(&mut input)?)
+			},
+			4 => (Round(0), SetId::decode(&mut input)?),
+			_ => return Err("not a legacy Commit or CatchUp gossip message".into()),
+		};
+
+		let PqGrandpaActivation::Legacy(activation) = pq_grandpa_from_set_id else {
+			return Err("legacy gossip fallback is unavailable".into())
+		};
+		if activation.is_some_and(|activation| set_id.0 >= activation) {
+			return Err("PQ-set gossip must use the current authority codec".into())
+		}
+
+		#[derive(Decode)]
+		struct LegacySignedPrevote<Header: sp_runtime::traits::Header> {
+			prevote: crate::Prevote<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Decode)]
+		struct LegacySignedPrecommit<Header: sp_runtime::traits::Header> {
+			precommit: crate::Precommit<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Decode)]
+		struct LegacyCommit<Header: sp_runtime::traits::Header> {
+			target_hash: Header::Hash,
+			target_number: Header::Number,
+			precommits: Vec<crate::Precommit<Header>>,
+			auth_data: Vec<([u8; 64], [u8; 32])>,
+		}
+		#[derive(Decode)]
+		struct LegacyCatchUp<Header: sp_runtime::traits::Header> {
+			round_number: u64,
+			prevotes: Vec<LegacySignedPrevote<Header>>,
+			precommits: Vec<LegacySignedPrecommit<Header>>,
+			base_hash: Header::Hash,
+			base_number: Header::Number,
+		}
+
+		let message = match variant {
+			1 => {
+				let commit = LegacyCommit::<Block::Header>::decode(&mut input)?;
+				GossipMessage::Commit(FullCommitMessage {
+					round,
+					set_id,
+					message: CompactCommit::<Block::Header> {
+						target_hash: commit.target_hash,
+						target_number: commit.target_number,
+						precommits: commit.precommits,
+						auth_data: commit
+							.auth_data
+							.into_iter()
+							.map(|(signature, id)| {
+								(
+									sp_core::ed25519::Signature::from_raw(signature).into(),
+									AuthorityId::Legacy(id),
+								)
+							})
+							.collect(),
+					},
+				})
+			},
+			4 => {
+				let catch_up = LegacyCatchUp::<Block::Header>::decode(&mut input)?;
+				GossipMessage::CatchUp(FullCatchUpMessage {
+					set_id,
+					message: CatchUp::<Block::Header> {
+						round_number: catch_up.round_number,
+						prevotes: catch_up
+							.prevotes
+							.into_iter()
+							.map(|signed| finality_grandpa::SignedPrevote {
+								prevote: signed.prevote,
+								signature: sp_core::ed25519::Signature::from_raw(signed.signature)
+									.into(),
+								id: AuthorityId::Legacy(signed.id),
+							})
+							.collect(),
+						precommits: catch_up
+							.precommits
+							.into_iter()
+							.map(|signed| finality_grandpa::SignedPrecommit {
+								precommit: signed.precommit,
+								signature: sp_core::ed25519::Signature::from_raw(signed.signature)
+									.into(),
+								id: AuthorityId::Legacy(signed.id),
+							})
+							.collect(),
+						base_hash: catch_up.base_hash,
+						base_number: catch_up.base_number,
+					},
+				})
+			},
+			_ => unreachable!(),
+		};
+		if !input.is_empty() {
+			return Err("trailing bytes after legacy gossip message".into())
+		}
+		Ok(message)
+	}
+
+	/// Encode pre-PQ global messages exactly as pre-PQ nodes expect them.
+	/// PQ sets always use the current authority representation.
+	pub(super) fn encode_with_legacy(
+		&self,
+		pq_grandpa_from_set_id: PqGrandpaActivation,
+	) -> Result<Vec<u8>, codec::Error> {
+		let set_id = match self {
+			Self::Commit(commit) => commit.set_id,
+			Self::CatchUp(catch_up) => catch_up.set_id,
+			_ => return Ok(self.encode()),
+		};
+		let PqGrandpaActivation::Legacy(activation) = pq_grandpa_from_set_id else {
+			return Ok(self.encode())
+		};
+		if activation.is_some_and(|activation| set_id.0 >= activation) {
+			return Ok(self.encode())
+		}
+
+		fn legacy_id(id: &AuthorityId) -> Result<[u8; 32], codec::Error> {
+			match id {
+				AuthorityId::Legacy(bytes) => Ok(*bytes),
+				AuthorityId::Pq { .. } =>
+					Err("PQ authority cannot be encoded in a legacy gossip message".into()),
+			}
+		}
+		fn legacy_signature(
+			signature: &crate::AuthoritySignature,
+		) -> Result<[u8; 64], codec::Error> {
+			match signature {
+				crate::AuthoritySignature::Legacy(signature) => {
+					let bytes: &[u8] = signature.as_ref();
+					bytes.try_into().map_err(|_| "legacy signature is not 64 bytes".into())
+				},
+				_ => Err("PQ signature cannot be encoded in legacy gossip".into()),
+			}
+		}
+
+		let mut raw = Vec::new();
+		match self {
+			Self::Commit(commit) => {
+				1u8.encode_to(&mut raw);
+				commit.round.encode_to(&mut raw);
+				commit.set_id.encode_to(&mut raw);
+				commit.message.target_hash.encode_to(&mut raw);
+				commit.message.target_number.encode_to(&mut raw);
+				commit.message.precommits.encode_to(&mut raw);
+				let auth_data = commit
+					.message
+					.auth_data
+					.iter()
+					.map(|(signature, id)| Ok((legacy_signature(signature)?, legacy_id(id)?)))
+					.collect::<Result<Vec<_>, codec::Error>>()?;
+				auth_data.encode_to(&mut raw);
+			},
+			Self::CatchUp(catch_up) => {
+				4u8.encode_to(&mut raw);
+				catch_up.set_id.encode_to(&mut raw);
+				catch_up.message.round_number.encode_to(&mut raw);
+				let prevotes = catch_up
+					.message
+					.prevotes
+					.iter()
+					.map(|signed| {
+						Ok((
+							&signed.prevote,
+							legacy_signature(&signed.signature)?,
+							legacy_id(&signed.id)?,
+						))
+					})
+					.collect::<Result<Vec<_>, codec::Error>>()?;
+				prevotes.encode_to(&mut raw);
+				let precommits = catch_up
+					.message
+					.precommits
+					.iter()
+					.map(|signed| {
+						Ok((
+							&signed.precommit,
+							legacy_signature(&signed.signature)?,
+							legacy_id(&signed.id)?,
+						))
+					})
+					.collect::<Result<Vec<_>, codec::Error>>()?;
+				precommits.encode_to(&mut raw);
+				catch_up.message.base_hash.encode_to(&mut raw);
+				catch_up.message.base_number.encode_to(&mut raw);
+			},
+			_ => unreachable!(),
+		}
+		Ok(raw)
+	}
 }
 
 impl<Block: BlockT> From<NeighborPacket<NumberFor<Block>>> for GossipMessage<Block> {
@@ -751,6 +965,7 @@ struct Inner<Block: BlockT> {
 	next_rebroadcast: Instant,
 	pending_catch_up: PendingCatchUp,
 	catch_up_config: CatchUpConfig,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 }
 
 type MaybeMessage<Block> = Option<(Vec<PeerId>, NeighborPacket<NumberFor<Block>>)>;
@@ -782,6 +997,7 @@ impl<Block: BlockT> Inner<Block> {
 			authorities: Vec::new(),
 			pending_catch_up: PendingCatchUp::None,
 			catch_up_config,
+			pq_grandpa_from_set_id: PqGrandpaActivation::Legacy(None),
 			config,
 		}
 	}
@@ -921,12 +1137,16 @@ impl<Block: BlockT> Inner<Block> {
 			return Action::Discard(cost::UNKNOWN_VOTER)
 		}
 
-		if !sp_consensus_grandpa::check_message_signature(
+		if !self.pq_grandpa_from_set_id.is_available() {
+			return Action::Discard(cost::BAD_SIGNATURE)
+		}
+		if !sp_consensus_grandpa::check_message_signature_with_activation(
 			&full.message.message,
 			&full.message.id,
 			&full.message.signature,
 			full.round.0,
 			full.set_id.0,
+			self.pq_grandpa_from_set_id.value(),
 		) {
 			debug!(target: LOG_TARGET, "Bad message signature {}", full.message.id);
 			telemetry!(
@@ -1372,6 +1592,10 @@ impl<Block: BlockT> GossipValidator<Block> {
 		}
 	}
 
+	pub(super) fn set_pq_grandpa_from_set_id(&self, activation: PqGrandpaActivation) {
+		self.inner.write().pq_grandpa_from_set_id = activation;
+	}
+
 	/// Note that we've imported a commit finalizing a given block.
 	/// `set_id` & `round` are the ones the commit message is from and not necessarily
 	/// the latest set ID & round started.
@@ -1403,7 +1627,7 @@ impl<Block: BlockT> GossipValidator<Block> {
 	pub(super) fn do_validate(
 		&self,
 		who: &PeerId,
-		mut data: &[u8],
+		data: &[u8],
 	) -> (Action<Block::Hash>, Vec<Block::Hash>, Option<GossipMessage<Block>>) {
 		let mut broadcast_topics = Vec::new();
 		let mut peer_reply = None;
@@ -1412,7 +1636,8 @@ impl<Block: BlockT> GossipValidator<Block> {
 		let message_name;
 
 		let action = {
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			let activation = self.inner.read().pq_grandpa_from_set_id;
+			match GossipMessage::<Block>::decode_with_legacy(data, activation) {
 				Ok(GossipMessage::Vote(ref message)) => {
 					message_name = Some("vote");
 					self.inner.write().validate_round_message(who, message)
@@ -1521,7 +1746,14 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 
 		// not with lock held!
 		if let Some(msg) = peer_reply {
-			context.send_message(who, msg.encode());
+			let encoded = msg.encode_with_legacy(self.inner.read().pq_grandpa_from_set_id);
+			match encoded {
+				Ok(data) => context.send_message(who, data),
+				Err(error) => {
+					debug!(target: LOG_TARGET, "Cannot encode catch-up reply: {}", error);
+					self.report(*who, cost::MALFORMED_CATCH_UP);
+				},
+			}
 		}
 
 		for topic in broadcast_topics {
@@ -1564,7 +1796,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 			(RwLockWriteGuard::downgrade(inner), do_rebroadcast)
 		};
 
-		Box::new(move |who, intent, topic, mut data| {
+		Box::new(move |who, intent, topic, data| {
 			if let MessageIntent::PeriodicRebroadcast = intent {
 				return do_rebroadcast
 			}
@@ -1602,7 +1834,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 				return false // cannot evaluate until we have a local view.
 			};
 
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			match GossipMessage::<Block>::decode_with_legacy(data, inner.pq_grandpa_from_set_id) {
 				Err(_) => false,
 				Ok(GossipMessage::Commit(full)) => {
 					// we only broadcast commit messages if they're for the same
@@ -1610,8 +1842,8 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 					// last received by peer, additionally we make sure to only
 					// broadcast our best commit.
 					peer.view.consider_global(set_id, full.message.target_number) ==
-						Consider::Accept && Some(&full.message.target_number) ==
-						local_view.last_commit_height()
+						Consider::Accept &&
+						Some(&full.message.target_number) == local_view.last_commit_height()
 				},
 				Ok(GossipMessage::Neighbor(_)) => false,
 				Ok(GossipMessage::CatchUpRequest(_)) => false,
@@ -1623,7 +1855,7 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 
 	fn message_expired<'a>(&'a self) -> Box<dyn FnMut(Block::Hash, &[u8]) -> bool + 'a> {
 		let inner = self.inner.read();
-		Box::new(move |topic, mut data| {
+		Box::new(move |topic, data| {
 			// if the topic is not one of the ones that we are keeping at the moment,
 			// it is expired.
 			match inner.live_topics.topic_info(&topic) {
@@ -1638,14 +1870,15 @@ impl<Block: BlockT> sc_network_gossip::Validator<Block> for GossipValidator<Bloc
 			};
 
 			// global messages -- only keep the best commit.
-			match GossipMessage::<Block>::decode_all(&mut data) {
+			match GossipMessage::<Block>::decode_with_legacy(data, inner.pq_grandpa_from_set_id) {
 				Err(_) => true,
 				Ok(GossipMessage::Commit(full)) => match local_view.last_commit {
 					Some((number, round, set_id)) =>
 					// we expire any commit message that doesn't target the same block
 					// as our best commit or isn't from the same round and set id
 						!(full.message.target_number == number &&
-							full.round == round && full.set_id == set_id),
+							full.round == round &&
+							full.set_id == set_id),
 					None => true,
 				},
 				Ok(_) => true,
@@ -1661,12 +1894,16 @@ pub(super) struct PeerReport {
 }
 
 #[cfg(test)]
+#[path = "legacy_gossip_tests.rs"]
+mod legacy_gossip_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::{super::NEIGHBOR_REBROADCAST_PERIOD, environment::SharedVoterSetState, *};
 	use crate::communication;
 	use sc_network::config::Role;
 	use sc_network_gossip::Validator as GossipValidatorT;
-	use sp_core::{crypto::UncheckedFrom, H256};
+	use sp_core::H256;
 	use std::time::Instant;
 	use substrate_test_runtime_client::runtime::{Block, Header};
 
@@ -1690,7 +1927,7 @@ mod tests {
 
 		let base = (H256::zero(), 0);
 
-		let voters = vec![(AuthorityId::unchecked_from([1; 32]), 1)];
+		let voters = vec![(AuthorityId::from([1; 32]), 1)];
 		let voters = AuthoritySet::genesis(voters).unwrap();
 
 		let set_state = VoterSetState::live(0, &voters, base);
@@ -1890,7 +2127,7 @@ mod tests {
 
 		let (val, _) = GossipValidator::<Block>::new(config(), voter_set_state(), None, None);
 		let set_id = 1;
-		let auth = AuthorityId::unchecked_from([1u8; 32]);
+		let auth = AuthorityId::from([1u8; 32]);
 		let peer = PeerId::random();
 
 		val.note_set(SetId(set_id), vec![auth.clone()], |_, _| {});
@@ -1907,8 +2144,8 @@ mod tests {
 						target_hash: Default::default(),
 						target_number: 10,
 					}),
-					signature: UncheckedFrom::unchecked_from([1; 64]),
-					id: UncheckedFrom::unchecked_from([2u8; 32]),
+					signature: sp_core::ed25519::Signature::from_raw([1; 64]).into(),
+					id: AuthorityId::from([2u8; 32]),
 				},
 			},
 		);
@@ -1923,7 +2160,7 @@ mod tests {
 						target_hash: Default::default(),
 						target_number: 10,
 					}),
-					signature: UncheckedFrom::unchecked_from([1; 64]),
+					signature: sp_core::ed25519::Signature::from_raw([1; 64]).into(),
 					id: auth.clone(),
 				},
 			},
@@ -1938,7 +2175,7 @@ mod tests {
 		let (val, _) = GossipValidator::<Block>::new(config(), voter_set_state(), None, None);
 
 		let set_id = 1;
-		let auth = AuthorityId::unchecked_from([1u8; 32]);
+		let auth = AuthorityId::from([1u8; 32]);
 		let peer = PeerId::random();
 
 		val.note_set(SetId(set_id), vec![auth.clone()], |_, _| {});
@@ -2001,7 +2238,7 @@ mod tests {
 		let (val, _) = GossipValidator::<Block>::new(config(), set_state.clone(), None, None);
 
 		let set_id = 1;
-		let auth = AuthorityId::unchecked_from([1u8; 32]);
+		let auth = AuthorityId::from([1u8; 32]);
 		let peer = PeerId::random();
 
 		val.note_set(SetId(set_id), vec![auth.clone()], |_, _| {});
@@ -2571,13 +2808,12 @@ mod tests {
 	fn allow_noting_different_authorities_for_same_set() {
 		let (val, _) = GossipValidator::<Block>::new(config(), voter_set_state(), None, None);
 
-		let a1 = vec![UncheckedFrom::unchecked_from([0; 32])];
+		let a1 = vec![AuthorityId::from([0; 32])];
 		val.note_set(SetId(1), a1.clone(), |_, _| {});
 
 		assert_eq!(val.inner().read().authorities, a1);
 
-		let a2 =
-			vec![UncheckedFrom::unchecked_from([1; 32]), UncheckedFrom::unchecked_from([2; 32])];
+		let a2 = vec![AuthorityId::from([1; 32]), AuthorityId::from([2; 32])];
 		val.note_set(SetId(1), a2.clone(), |_, _| {});
 
 		assert_eq!(val.inner().read().authorities, a2);

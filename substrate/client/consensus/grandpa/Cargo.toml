@@ -77,6 +77,8 @@ sp-keystore.default-features = true
 sp-keystore.workspace = true
 sp-runtime.default-features = true
 sp-runtime.workspace = true
+subtensor-pq-consensus.default-features = true
+subtensor-pq-consensus.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -19,7 +19,9 @@
 
 #![cfg(test)]
 
-use crate::{self as pallet_grandpa, AuthorityId, AuthorityList, Config, ConsensusLog};
+use crate::{
+	self as pallet_grandpa, AuthorityId, AuthorityList, Config, ConsensusLog, SessionAuthorityId,
+};
 use codec::Encode;
 use finality_grandpa;
 use frame_election_provider_support::{
@@ -32,7 +34,7 @@ use frame_support::{
 };
 use pallet_session::historical as pallet_session_historical;
 use sp_consensus_grandpa::{RoundNumber, SetId, GRANDPA_ENGINE_ID};
-use sp_core::{ConstBool, H256};
+use sp_core::{crypto::ByteArray as _, ConstBool, H256};
 use sp_keyring::Ed25519Keyring;
 use sp_runtime::{
 	curve::PiecewiseLinear,
@@ -212,7 +214,9 @@ pub fn grandpa_log(log: ConsensusLog<u64>) -> DigestItem {
 
 pub fn to_authorities(vec: Vec<(u64, u64)>) -> AuthorityList {
 	vec.into_iter()
-		.map(|(id, weight)| (UintAuthorityId(id).to_public_key::<AuthorityId>(), weight))
+		.map(|(id, weight)| {
+			(UintAuthorityId(id).to_public_key::<SessionAuthorityId>().into(), weight)
+		})
 		.collect()
 }
 
@@ -244,7 +248,9 @@ pub fn new_test_ext_raw_authorities(authorities: AuthorityList) -> sp_io::TestEx
 			(
 				i as u64,
 				i as u64,
-				TestSessionKeys { grandpa_authority: AuthorityId::from(k.clone()) },
+				TestSessionKeys {
+					grandpa_authority: SessionAuthorityId::from_slice(k.as_ref()).unwrap(),
+				},
 			)
 		})
 		.collect();
@@ -333,7 +339,7 @@ pub fn generate_equivocation_proof(
 		set_id,
 		sp_consensus_grandpa::Equivocation::Prevote(finality_grandpa::Equivocation {
 			round_number: vote1.0,
-			identity: vote1.3.public().into(),
+			identity: sp_consensus_grandpa::legacy_authority(vote1.3.public()),
 			first: (prevote1, signed1),
 			second: (prevote2, signed2),
 		}),

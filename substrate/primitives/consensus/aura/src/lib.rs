@@ -94,4 +94,10 @@ sp_api::decl_runtime_apis! {
 		/// Return the current set of authorities.
 		fn authorities() -> Vec<AuthorityId>;
 	}
+
+	/// Post-quantum consensus activation, selected at the parent block.
+	pub trait PqConsensusApi {
+		/// Aura seals at or after this slot use the scheme on each PQ authority.
+		fn pq_aura_from_slot() -> Option<Slot>;
+	}
 }

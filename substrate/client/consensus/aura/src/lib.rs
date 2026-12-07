@@ -32,45 +32,64 @@
 #![forbid(missing_docs, unsafe_code)]
 use std::{fmt::Debug, marker::PhantomData, pin::Pin, sync::Arc};
 
-use codec::Codec;
+use codec::{Codec, Encode};
 use futures::prelude::*;
 
-use sc_client_api::{backend::AuxStore, BlockOf};
+use sc_client_api::{backend::AuxStore, BlockOf, CallExecutor, ExecutorProvider};
 use sc_consensus::{BlockImport, BlockImportParams, ForkChoiceStrategy, StateAction};
 use sc_consensus_slots::{
 	BackoffAuthoringBlocksStrategy, InherentDataProviderExt, SimpleSlotWorkerToSlotWorker,
 	SlotInfo, StorageChanges,
 };
 use sc_telemetry::TelemetryHandle;
-use sp_api::{Core, ProvideRuntimeApi};
-use sp_application_crypto::AppPublic;
+use sp_api::{ApiExt, CallContext, Core, ProvideRuntimeApi};
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{BlockOrigin, Environment, Error as ConsensusError, Proposer, SelectChain};
 use sp_consensus_slots::Slot;
-use sp_core::crypto::Pair;
 use sp_inherents::CreateInherentDataProviders;
 use sp_keystore::KeystorePtr;
-use sp_runtime::traits::{Block as BlockT, Header, Member, NumberFor};
+use sp_runtime::{
+	traits::{Block as BlockT, Header, Member, NumberFor},
+	DigestItem,
+};
 
+mod dual;
 mod import_queue;
 pub mod standalone;
 
 pub use crate::standalone::{find_pre_digest, slot_duration};
+pub use dual::{
+	sign_slh_for_test, slh_public_to_authority_id, verify, AuraConsensusPair, AuraPair, AuraScheme,
+	AuraSeal, PqAuraPair,
+};
 pub use import_queue::{
 	build_verifier, import_queue, AuraVerifier, BuildVerifierParams, CheckForEquivocation,
 	ImportQueueParams,
 };
+/// Sign an Aura seal on a blocking worker so the async reactor remains responsive.
+#[doc(hidden)]
+pub async fn seal_on_blocking_worker<P: AuraConsensusPair + 'static>(
+	header_hash: Vec<u8>,
+	scheme: AuraScheme,
+	public: P::Public,
+	keystore: KeystorePtr,
+) -> Result<P::Signature, String> {
+	tokio::task::spawn_blocking(move || P::seal(&header_hash, scheme, &public, &keystore))
+		.await
+		.map_err(|error| error.to_string())?
+}
+
 pub use sc_consensus_slots::SlotProportion;
 pub use sp_consensus::SyncOracle;
 pub use sp_consensus_aura::{
 	digests::CompatibleDigestItem,
 	inherents::{InherentDataProvider, InherentType as AuraInherent, INHERENT_IDENTIFIER},
-	AuraApi, ConsensusLog, SlotDuration, AURA_ENGINE_ID,
+	AuraApi, ConsensusLog, PqConsensusApi, SlotDuration, AURA_ENGINE_ID,
 };
 
 const LOG_TARGET: &str = "aura";
 
-type AuthorityId<P> = <P as Pair>::Public;
+type AuthorityId<P> = <P as AuraConsensusPair>::Public;
 
 /// Run `AURA` in a compatibility mode.
 ///
@@ -171,12 +190,18 @@ pub fn start_aura<P, B, C, SC, I, PF, SO, L, CIDP, BS, Error>(
 	}: StartAuraParams<C, SC, I, PF, SO, L, CIDP, BS, NumberFor<B>>,
 ) -> Result<impl Future<Output = ()>, ConsensusError>
 where
-	P: Pair,
-	P::Public: AppPublic + Member,
+	P: AuraConsensusPair + 'static,
+	P::Public: Member,
 	P::Signature: TryFrom<Vec<u8>> + Member + Codec,
 	B: BlockT,
-	C: ProvideRuntimeApi<B> + BlockOf + AuxStore + HeaderBackend<B> + Send + Sync,
-	C::Api: AuraApi<B, AuthorityId<P>>,
+	C: ProvideRuntimeApi<B>
+		+ BlockOf
+		+ AuxStore
+		+ HeaderBackend<B>
+		+ Send
+		+ Sync
+		+ ExecutorProvider<B>,
+	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
 	SC: SelectChain<B>,
 	I: BlockImport<B> + Send + Sync + 'static,
 	PF: Environment<B, Error = Error> + Send + Sync + 'static,
@@ -271,17 +296,23 @@ pub fn build_aura_worker<P, B, C, PF, I, SO, L, BS, Error>(
 	BlockImport = I,
 	SyncOracle = SO,
 	JustificationSyncLink = L,
-	Claim = P::Public,
+	Claim = (P::Public, Slot),
 	AuxData = Vec<AuthorityId<P>>,
 >
 where
 	B: BlockT,
-	C: ProvideRuntimeApi<B> + BlockOf + AuxStore + HeaderBackend<B> + Send + Sync,
-	C::Api: AuraApi<B, AuthorityId<P>>,
+	C: ProvideRuntimeApi<B>
+		+ BlockOf
+		+ AuxStore
+		+ HeaderBackend<B>
+		+ Send
+		+ Sync
+		+ ExecutorProvider<B>,
+	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
 	PF: Environment<B, Error = Error> + Send + Sync + 'static,
 	PF::Proposer: Proposer<B, Error = Error>,
-	P: Pair,
-	P::Public: AppPublic + Member,
+	P: AuraConsensusPair + 'static,
+	P::Public: Member,
 	P::Signature: TryFrom<Vec<u8>> + Member + Codec,
 	I: BlockImport<B> + Send + Sync + 'static,
 	Error: std::error::Error + Send + From<ConsensusError> + 'static,
@@ -327,13 +358,13 @@ impl<B, C, E, I, P, Error, SO, L, BS> sc_consensus_slots::SimpleSlotWorker<B>
 	for AuraWorker<C, E, I, P, SO, L, BS, NumberFor<B>>
 where
 	B: BlockT,
-	C: ProvideRuntimeApi<B> + BlockOf + HeaderBackend<B> + Sync,
-	C::Api: AuraApi<B, AuthorityId<P>>,
+	C: ProvideRuntimeApi<B> + BlockOf + HeaderBackend<B> + Sync + ExecutorProvider<B>,
+	C::Api: AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
 	E: Environment<B, Error = Error> + Send + Sync,
 	E::Proposer: Proposer<B, Error = Error>,
 	I: BlockImport<B> + Send + Sync + 'static,
-	P: Pair,
-	P::Public: AppPublic + Member,
+	P: AuraConsensusPair + 'static,
+	P::Public: Member,
 	P::Signature: TryFrom<Vec<u8>> + Member + Codec,
 	SO: SyncOracle + Send + Clone + Sync,
 	L: sc_consensus::JustificationSyncLink<B>,
@@ -346,7 +377,7 @@ where
 	type CreateProposer =
 		Pin<Box<dyn Future<Output = Result<E::Proposer, ConsensusError>> + Send + 'static>>;
 	type Proposer = E::Proposer;
-	type Claim = P::Public;
+	type Claim = (P::Public, Slot);
 	type AuxData = Vec<AuthorityId<P>>;
 
 	fn logging_target(&self) -> &'static str {
@@ -376,7 +407,28 @@ where
 		slot: Slot,
 		authorities: &Self::AuxData,
 	) -> Option<Self::Claim> {
-		crate::standalone::claim_slot::<P>(slot, authorities, &self.keystore).await
+		let public = authorities.get((*slot % authorities.len() as u64) as usize)?;
+		let from_slot = match aura_scheme_at(self.client.as_ref(), _header.hash(), slot) {
+			Ok(from_slot) => from_slot,
+			Err(error) => {
+				log::warn!(target: LOG_TARGET, "Could not read PQ Aura activation for slot {slot:?}: {error}");
+				return None
+			},
+		};
+		let scheme = P::scheme(public, from_slot, slot);
+		let authorities = authorities.to_vec();
+		let keystore = self.keystore.clone();
+		let authority_count = authorities.len();
+		let claimed = tokio::task::spawn_blocking(move || {
+			P::claim_slot(slot, scheme, &authorities, &keystore)
+		})
+		.await
+		.ok()
+		.flatten();
+		if claimed.is_none() && matches!(scheme, AuraScheme::Pq(_)) {
+			log::warn!(target: LOG_TARGET, "Could not claim expected PQ Aura slot {slot:?}: scheme={scheme:?}, authorities={authority_count}");
+		}
+		claimed.map(|public| (public, slot))
 	}
 
 	fn pre_digest_data(&self, slot: Slot, _claim: &Self::Claim) -> Vec<sp_runtime::DigestItem> {
@@ -389,11 +441,22 @@ where
 		header_hash: &B::Hash,
 		body: Vec<B::Extrinsic>,
 		storage_changes: StorageChanges<B>,
-		public: Self::Claim,
+		(public, slot): Self::Claim,
 		_authorities: Self::AuxData,
 	) -> Result<sc_consensus::BlockImportParams<B>, ConsensusError> {
-		let signature_digest_item =
-			crate::standalone::seal::<_, P>(header_hash, &public, &self.keystore)?;
+		let signature_digest_item = {
+			let from_slot = aura_scheme_at(self.client.as_ref(), *header.parent_hash(), slot)?;
+			let scheme = P::scheme(&public, from_slot, slot);
+			let signature = seal_on_blocking_worker::<P>(
+				header_hash.as_ref().to_vec(),
+				scheme,
+				public,
+				self.keystore.clone(),
+			)
+			.await
+			.map_err(ConsensusError::CannotSign)?;
+			DigestItem::Seal(AURA_ENGINE_ID, signature.encode())
+		};
 
 		let mut import_block = BlockImportParams::new(BlockOrigin::Own, header);
 		import_block.post_digests.push(signature_digest_item);
@@ -504,6 +567,28 @@ impl<B: BlockT> From<crate::standalone::PreDigestLookupError> for Error<B> {
 	}
 }
 
+fn aura_scheme_at<B, C>(
+	client: &C,
+	parent_hash: B::Hash,
+	_slot: Slot,
+) -> Result<Option<Slot>, ConsensusError>
+where
+	B: BlockT,
+	C: ProvideRuntimeApi<B>,
+	C::Api: ApiExt<B> + PqConsensusApi<B>,
+{
+	let runtime_api = client.runtime_api();
+	if !runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
+		ConsensusError::ClientImport(format!("could not inspect PQ Aura activation API: {error}"))
+	})? {
+		return Ok(None)
+	}
+	let from_slot = runtime_api.pq_aura_from_slot(parent_hash).map_err(|error| {
+		ConsensusError::ClientImport(format!("could not read PQ Aura activation: {error}"))
+	})?;
+	Ok(from_slot)
+}
+
 fn authorities<A, B, C>(
 	client: &C,
 	parent_hash: B::Hash,
@@ -513,10 +598,33 @@ fn authorities<A, B, C>(
 where
 	A: Codec + Debug,
 	B: BlockT,
-	C: ProvideRuntimeApi<B>,
-	C::Api: AuraApi<B, A>,
+	C: ProvideRuntimeApi<B> + ExecutorProvider<B>,
+	C::Api: AuraApi<B, A> + ApiExt<B> + PqConsensusApi<B>,
 {
 	let runtime_api = client.runtime_api();
+	let legacy = !runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
+		log::warn!(target: LOG_TARGET, "Could not detect PQ Aura API at {parent_hash:?}: {error:?}");
+		ConsensusError::InvalidAuthoritiesSet
+	})?;
+
+	if legacy {
+		let raw = client.executor().call(parent_hash, "AuraApi_authorities", &[], CallContext::Offchain)
+			.map_err(|error| {
+				log::warn!(target: LOG_TARGET, "Could not fetch legacy Aura authorities at {parent_hash:?}: {error:?}");
+				ConsensusError::InvalidAuthoritiesSet
+			})?;
+		let keys = subtensor_pq_consensus::PqAuthorityId::decode_legacy_authorities(&raw)
+			.ok_or(ConsensusError::InvalidAuthoritiesSet)?;
+		return keys
+			.into_iter()
+			.map(|key| {
+				// The node uses PqAuthorityId, so raw colliding bytes must be escaped
+				// before decoding its tagged wire representation.
+				A::decode(&mut key.encode().as_slice())
+					.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
+			})
+			.collect()
+	}
 
 	match compatibility_mode {
 		CompatibilityMode::None => {},
@@ -540,8 +648,7 @@ where
 
 	runtime_api
 		.authorities(parent_hash)
-		.ok()
-		.ok_or(ConsensusError::InvalidAuthoritiesSet)
+		.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
 }
 
 #[cfg(test)]
@@ -569,10 +676,7 @@ mod tests {
 		task::Poll,
 		time::{Duration, Instant},
 	};
-	use substrate_test_runtime_client::{
-		runtime::{Header, H256},
-		TestClient,
-	};
+	use substrate_test_runtime_client::TestClient;
 
 	const SLOT_DURATION_MS: u64 = 1000;
 
@@ -796,6 +900,7 @@ mod tests {
 		let peer = net.peer(3);
 		let client = peer.client().as_client();
 		let environ = DummyFactory(client.clone());
+		let head = client.expect_header(client.chain_info().best_hash).unwrap();
 
 		let mut worker = AuraWorker {
 			client: client.clone(),
@@ -813,13 +918,6 @@ mod tests {
 			_phantom: PhantomData::<fn() -> AuthorityPair>,
 		};
 
-		let head = Header::new(
-			1,
-			H256::from_low_u64_be(0),
-			H256::from_low_u64_be(0),
-			Default::default(),
-			Default::default(),
-		);
 		assert!(worker.claim_slot(&head, 0.into(), &authorities).await.is_none());
 		assert!(worker.claim_slot(&head, 1.into(), &authorities).await.is_none());
 		assert!(worker.claim_slot(&head, 2.into(), &authorities).await.is_none());

@@ -30,6 +30,10 @@ use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor};
 
 use crate::{AuthorityList, Commit, Error};
 
+#[cfg(test)]
+#[path = "legacy_justification_tests.rs"]
+mod legacy_justification_tests;
+
 /// A GRANDPA justification for block finality, it includes a commit message and
 /// an ancestry proof including all headers routing all precommit target blocks
 /// to the commit target block. Due to the current voting strategy the precommit
@@ -43,6 +47,55 @@ pub struct GrandpaJustification<Block: BlockT> {
 	/// The GRANDPA justification for block finality.
 	pub justification: sp_consensus_grandpa::GrandpaJustification<Block::Header>,
 	_block: PhantomData<Block>,
+}
+
+impl<Block: BlockT> GrandpaJustification<Block> {
+	pub(crate) fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		if let Ok(justification) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(justification);
+		}
+		#[derive(Decode)]
+		struct LegacySignedPrecommit<Header: HeaderT> {
+			precommit: crate::Precommit<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Decode)]
+		struct LegacyCommit<Header: HeaderT> {
+			target_hash: Header::Hash,
+			target_number: Header::Number,
+			precommits: Vec<LegacySignedPrecommit<Header>>,
+		}
+		#[derive(Decode)]
+		struct LegacyJustification<Header: HeaderT> {
+			round: u64,
+			commit: LegacyCommit<Header>,
+			votes_ancestries: Vec<Header>,
+		}
+		let legacy = LegacyJustification::<Block::Header>::decode_all(&mut &bytes[..])?;
+		Ok(Self {
+			justification: sp_consensus_grandpa::GrandpaJustification {
+				round: legacy.round,
+				commit: finality_grandpa::Commit {
+					target_hash: legacy.commit.target_hash,
+					target_number: legacy.commit.target_number,
+					precommits: legacy
+						.commit
+						.precommits
+						.into_iter()
+						.map(|signed| finality_grandpa::SignedPrecommit {
+							precommit: signed.precommit,
+							signature: sp_core::ed25519::Signature::from_raw(signed.signature)
+								.into(),
+							id: AuthorityId::Legacy(signed.id),
+						})
+						.collect(),
+				},
+				votes_ancestries: legacy.votes_ancestries,
+			},
+			_block: PhantomData,
+		})
+	}
 }
 
 impl<Block: BlockT> From<sp_consensus_grandpa::GrandpaJustification<Block::Header>>
@@ -136,7 +189,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	{
-		let justification = GrandpaJustification::<Block>::decode_all(&mut &*encoded)
+		let justification = GrandpaJustification::<Block>::decode_with_legacy(encoded)
 			.map_err(|_| ClientError::JustificationDecode)?;
 
 		if (
@@ -149,6 +202,49 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		} else {
 			justification.verify_with_voter_set(set_id, voters).map(|_| justification)
 		}
+	}
+
+	/// Decode and validate with the scheme selected by the set's activation.
+	pub fn decode_and_verify_finalizes_with_activation(
+		encoded: &[u8],
+		finalized_target: (Block::Hash, NumberFor<Block>),
+		set_id: u64,
+		voters: &VoterSet<AuthorityId>,
+		pq_grandpa_from_set_id: Option<crate::SetId>,
+	) -> Result<Self, ClientError>
+	where
+		NumberFor<Block>: finality_grandpa::BlockNumberOps,
+	{
+		let justification = GrandpaJustification::<Block>::decode_with_legacy(encoded)
+			.map_err(|_| ClientError::JustificationDecode)?;
+		if (
+			justification.justification.commit.target_hash,
+			justification.justification.commit.target_number,
+		) != finalized_target
+		{
+			Err(ClientError::BadJustification(
+				"invalid commit target in grandpa justification".to_string(),
+			))
+		} else {
+			justification
+				.verify_with_voter_set_and_activation(set_id, voters, pq_grandpa_from_set_id)
+				.map(|_| justification)
+		}
+	}
+
+	/// Validate with the scheme selected by the set's activation.
+	pub fn verify_with_activation(
+		&self,
+		set_id: u64,
+		authorities: &AuthorityList,
+		pq_grandpa_from_set_id: Option<crate::SetId>,
+	) -> Result<(), ClientError>
+	where
+		NumberFor<Block>: finality_grandpa::BlockNumberOps,
+	{
+		let voters = VoterSet::new(authorities.iter().cloned())
+			.ok_or(ClientError::Consensus(sp_consensus::Error::InvalidAuthoritiesSet))?;
+		self.verify_with_voter_set_and_activation(set_id, &voters, pq_grandpa_from_set_id)
 	}
 
 	/// Validate the commit and the votes' ancestry proofs.
@@ -167,6 +263,18 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		&self,
 		set_id: u64,
 		voters: &VoterSet<AuthorityId>,
+	) -> Result<(), ClientError>
+	where
+		NumberFor<Block>: finality_grandpa::BlockNumberOps,
+	{
+		self.verify_with_voter_set_and_activation(set_id, voters, None)
+	}
+
+	pub(crate) fn verify_with_voter_set_and_activation(
+		&self,
+		set_id: u64,
+		voters: &VoterSet<AuthorityId>,
+		pq_grandpa_from_set_id: Option<crate::SetId>,
 	) -> Result<(), ClientError>
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
@@ -205,12 +313,13 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		let mut buf = Vec::new();
 		let mut visited_hashes = HashSet::new();
 		for signed in self.justification.commit.precommits.iter() {
-			if !sp_consensus_grandpa::check_message_signature_with_buffer(
+			if !sp_consensus_grandpa::check_message_signature_with_activation_and_buffer(
 				&finality_grandpa::Message::Precommit(signed.precommit.clone()),
 				&signed.id,
 				&signed.signature,
 				self.justification.round,
 				set_id,
+				pq_grandpa_from_set_id,
 				&mut buf,
 			) {
 				return Err(ClientError::BadJustification(

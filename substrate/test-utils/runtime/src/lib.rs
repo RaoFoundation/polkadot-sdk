@@ -703,6 +703,12 @@ impl_runtime_apis! {
 		}
 	}
 
+	impl sp_consensus_aura::PqConsensusApi<Block> for Runtime {
+		fn pq_aura_from_slot() -> Option<sp_consensus_aura::Slot> {
+			None
+		}
+	}
+
 	impl sp_consensus_babe::BabeApi<Block> for Runtime {
 		fn configuration() -> sp_consensus_babe::BabeConfiguration {
 			let epoch_config = Babe::epoch_config().unwrap_or(TEST_RUNTIME_BABE_EPOCH_CONFIGURATION);
@@ -792,6 +798,16 @@ impl_runtime_apis! {
 			_set_id: sp_consensus_grandpa::SetId,
 			_authority_id: sp_consensus_grandpa::AuthorityId,
 		) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
+			None
+		}
+	}
+
+	impl sp_consensus_grandpa::PqGrandpaConsensusApi<Block> for Runtime {
+		fn pq_aura_from_slot() -> Option<u64> {
+			None
+		}
+
+		fn pq_grandpa_from_set_id() -> Option<sp_consensus_grandpa::SetId> {
 			None
 		}
 	}

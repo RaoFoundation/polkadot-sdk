@@ -314,7 +314,10 @@ fn time_slot_have_sane_ord() {
 pub fn test_authorities() -> AuthorityList {
 	let authorities = vec![Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie];
 
-	authorities.into_iter().map(|id| (id.public().into(), 1u64)).collect()
+	authorities
+		.into_iter()
+		.map(|id| (sp_consensus_grandpa::legacy_authority(id.public()), 1u64))
+		.collect()
 }
 
 #[test]
@@ -381,7 +384,7 @@ fn report_equivocation_current_set_works() {
 		// check that the balances of all other validators are left intact.
 		for validator in &validators {
 			if *validator == equivocation_validator_id {
-				continue
+				continue;
 			}
 
 			assert_eq!(Balances::total_balance(validator), 10_000_000);
@@ -460,7 +463,7 @@ fn report_equivocation_old_set_works() {
 		// check that the balances of all other validators are left intact.
 		for validator in &validators {
 			if *validator == equivocation_validator_id {
-				continue
+				continue;
 			}
 
 			assert_eq!(Balances::total_balance(validator), 10_000_000);

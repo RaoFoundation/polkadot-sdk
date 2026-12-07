@@ -71,14 +71,13 @@ use sc_network::{types::ProtocolName, NetworkBackend, NotificationService};
 use sc_telemetry::{telemetry, TelemetryHandle, CONSENSUS_DEBUG, CONSENSUS_INFO};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver};
-use sp_api::ProvideRuntimeApi;
-use sp_application_crypto::AppCrypto;
+use sp_api::{ApiExt, ProvideRuntimeApi};
 use sp_blockchain::{Error as ClientError, HeaderBackend, HeaderMetadata, Result as ClientResult};
 use sp_consensus::SelectChain;
 use sp_consensus_grandpa::{
 	AuthorityList, AuthoritySignature, SetId, CLIENT_LOG_TARGET as LOG_TARGET,
 };
-use sp_core::{crypto::ByteArray, traits::CallContext};
+use sp_core::traits::CallContext;
 use sp_keystore::KeystorePtr;
 use sp_runtime::{
 	generic::BlockId,
@@ -126,12 +125,15 @@ mod until_imported;
 mod voting_rule;
 pub mod warp_proof;
 
+use authorities::PqGrandpaActivation;
 pub use authorities::{AuthoritySet, AuthoritySetChanges, SharedAuthoritySet};
 pub use aux_schema::best_justification;
 pub use communication::grandpa_protocol_name::standard_name as protocol_standard_name;
 pub use finality_grandpa::voter::report;
 pub use finality_proof::{FinalityProof, FinalityProofError, FinalityProofProvider};
-pub use import::{find_forced_change, find_scheduled_change, GrandpaBlockImport};
+pub use import::{
+	find_forced_change, find_legacy_change, find_scheduled_change, GrandpaBlockImport,
+};
 pub use justification::GrandpaJustification;
 pub use notification::{GrandpaJustificationSender, GrandpaJustificationStream};
 pub use observer::run_grandpa_observer;
@@ -147,8 +149,8 @@ use until_imported::UntilGlobalMessageBlocksImported;
 
 // Re-export these two because it's just so damn convenient.
 pub use sp_consensus_grandpa::{
-	AuthorityId, AuthorityPair, CatchUp, Commit, CompactCommit, GrandpaApi, Message, Precommit,
-	Prevote, PrimaryPropose, ScheduledChange, SignedMessage,
+	AuthorityId, AuthorityPair, CatchUp, Commit, CompactCommit, GrandpaApi, Message,
+	PqGrandpaConsensusApi, Precommit, Prevote, PrimaryPropose, ScheduledChange, SignedMessage,
 };
 use std::{collections::HashSet, marker::PhantomData};
 
@@ -333,6 +335,30 @@ where
 {
 }
 
+/// Read the SLH-DSA activation point at the parent state of a GRANDPA vote or import.
+///
+/// Runtimes predating the PQ API have no activation and must remain fully legacy.
+fn pq_grandpa_from_set_id<Block, Client>(
+	client: &Client,
+	parent: Block::Hash,
+) -> Result<PqGrandpaActivation, ClientError>
+where
+	Block: BlockT,
+	Client: ProvideRuntimeApi<Block>,
+	Client::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
+{
+	let api = client.runtime_api();
+	if !api
+		.has_api::<dyn PqGrandpaConsensusApi<Block>>(parent)
+		.map_err(|error| ClientError::Application(Box::new(error)))?
+	{
+		return Ok(PqGrandpaActivation::Legacy(None));
+	}
+	api.pq_grandpa_from_set_id(parent)
+		.map(PqGrandpaActivation::Legacy)
+		.map_err(|error| ClientError::Application(Box::new(error)))
+}
+
 /// Something that one can ask to do a block sync request.
 pub(crate) trait BlockSyncRequester<Block: BlockT> {
 	/// Notifies the sync service to try and sync the given block from the given
@@ -467,18 +493,26 @@ pub trait GenesisAuthoritySetProvider<Block: BlockT> {
 
 impl<Block: BlockT, E, Client> GenesisAuthoritySetProvider<Block> for Arc<Client>
 where
+	Client: ExecutorProvider<Block, Executor = E> + HeaderBackend<Block> + ProvideRuntimeApi<Block>,
 	E: CallExecutor<Block>,
-	Client: ExecutorProvider<Block, Executor = E> + HeaderBackend<Block>,
+	Client::Api: sp_api::ApiExt<Block>,
 {
 	fn get(&self) -> Result<AuthorityList, ClientError> {
+		let at = self.expect_block_hash_from_id(&BlockId::Number(Zero::zero()))?;
+		let legacy = !self
+			.runtime_api()
+			.has_api::<dyn PqGrandpaConsensusApi<Block>>(at)
+			.map_err(|error| ClientError::Application(Box::new(error)))?;
 		self.executor()
-			.call(
-				self.expect_block_hash_from_id(&BlockId::Number(Zero::zero()))?,
-				"GrandpaApi_grandpa_authorities",
-				&[],
-				CallContext::Offchain,
-			)
+			.call(at, "GrandpaApi_grandpa_authorities", &[], CallContext::Offchain)
 			.and_then(|call_result| {
+				if legacy {
+					return subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(&call_result)
+						.ok_or_else(|| ClientError::CallResultDecode(
+							"invalid exact-length legacy GRANDPA authorities",
+							codec::Error::from("invalid legacy authority list"),
+						))
+				}
 				Decode::decode(&mut &call_result[..]).map_err(|err| {
 					ClientError::CallResultDecode(
 						"failed to decode GRANDPA authorities set proof",
@@ -510,6 +544,7 @@ where
 	SC: SelectChain<Block>,
 	BE: Backend<Block> + 'static,
 	Client: ClientForGrandpa<Block, BE> + 'static,
+	Client::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 {
 	block_import_with_authority_set_hard_forks(
 		client,
@@ -558,6 +593,7 @@ where
 	SC: SelectChain<Block>,
 	BE: Backend<Block> + 'static,
 	Client: ClientForGrandpa<Block, BE> + 'static,
+	Client::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 {
 	let chain_info = client.info();
 	let genesis_hash = chain_info.genesis_hash;
@@ -651,15 +687,29 @@ fn global_communication<BE, Block: BlockT, C, N, S>(
 where
 	BE: Backend<Block> + 'static,
 	C: ClientForGrandpa<Block, BE> + 'static,
+	C::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 	N: NetworkT<Block>,
 	S: SyncingT<Block>,
 	NumberFor<Block>: BlockNumberOps,
 {
 	let is_voter = local_authority_id(voters, keystore).is_some();
 
+	let finalized_hash = client.info().finalized_hash;
+	let activation = match pq_grandpa_from_set_id::<Block, C>(&*client, finalized_hash) {
+		Ok(activation) => activation,
+		Err(error) => {
+			log::warn!(target: LOG_TARGET, "Unable to read GRANDPA PQ activation: {}", error);
+			PqGrandpaActivation::Unavailable
+		},
+	};
+
 	// verification stream
-	let (global_in, global_out) =
-		network.global_communication(communication::SetId(set_id), voters.clone(), is_voter);
+	let (global_in, global_out) = network.global_communication(
+		communication::SetId(set_id),
+		voters.clone(),
+		is_voter,
+		activation,
+	);
 
 	// block commit and catch up messages until relevant blocks are imported.
 	let global_in = UntilGlobalMessageBlocksImported::new(
@@ -747,7 +797,7 @@ where
 	VR: VotingRule<Block, C> + Clone + 'static,
 	NumberFor<Block>: BlockNumberOps,
 	C: ClientForGrandpa<Block, BE> + 'static,
-	C::Api: GrandpaApi<Block>,
+	C::Api: GrandpaApi<Block> + ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 {
 	let GrandpaParams {
 		mut config,
@@ -886,7 +936,7 @@ where
 	Block: BlockT,
 	B: Backend<Block> + 'static,
 	C: ClientForGrandpa<Block, B> + 'static,
-	C::Api: GrandpaApi<Block>,
+	C::Api: GrandpaApi<Block> + ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 	N: NetworkT<Block> + Sync,
 	S: SyncingT<Block> + Sync,
 	NumberFor<Block>: BlockNumberOps,
@@ -917,6 +967,7 @@ where
 		};
 
 		let voters = persistent_data.authority_set.current_authorities();
+		let canon_hash = client.info().finalized_hash;
 		let env = Arc::new(Environment {
 			client,
 			select_chain,
@@ -933,6 +984,7 @@ where
 			offchain_tx_pool_factory,
 			_phantom: PhantomData,
 		});
+		env.refresh_pq_grandpa_activation(canon_hash);
 
 		let mut work = VoterWork {
 			// `voter` is set to a temporary value and replaced below when
@@ -1069,6 +1121,7 @@ where
 					 weights are non-zero; qed.",
 				));
 
+				self.env.refresh_pq_grandpa_activation(new.canon_hash);
 				self.env = Arc::new(Environment {
 					voters,
 					set_id: new.set_id,
@@ -1117,7 +1170,7 @@ where
 	NumberFor<Block>: BlockNumberOps,
 	SC: SelectChain<Block> + 'static,
 	C: ClientForGrandpa<Block, B> + 'static,
-	C::Api: GrandpaApi<Block>,
+	C::Api: GrandpaApi<Block> + ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 	VR: VotingRule<Block, C> + Clone + 'static,
 {
 	type Output = Result<(), Error>;
@@ -1129,11 +1182,11 @@ where
 				// voters don't conclude naturally
 				return Poll::Ready(Err(Error::Safety(
 					"consensus-grandpa inner voter has concluded.".into(),
-				)))
+				)));
 			},
 			Poll::Ready(Err(CommandOrError::Error(e))) => {
 				// return inner observer error
-				return Poll::Ready(Err(e))
+				return Poll::Ready(Err(e));
 			},
 			Poll::Ready(Err(CommandOrError::VoterCommand(command))) => {
 				// some command issued internally
@@ -1146,7 +1199,7 @@ where
 			Poll::Pending => {},
 			Poll::Ready(None) => {
 				// the `voter_commands_rx` stream should never conclude since it's never closed.
-				return Poll::Ready(Err(Error::Safety("`voter_commands_rx` was closed.".into())))
+				return Poll::Ready(Err(Error::Safety("`voter_commands_rx` was closed.".into())));
 			},
 			Poll::Ready(Some(command)) => {
 				// some command issued externally
@@ -1169,7 +1222,16 @@ fn local_authority_id(
 	keystore.and_then(|keystore| {
 		voters
 			.iter()
-			.find(|(p, _)| keystore.has_keys(&[(p.to_raw_vec(), AuthorityId::ID)]))
+			.find(|(p, _)| {
+				let has_keys = keystore
+					.has_keys(&[(p.to_raw_vec(), sp_application_crypto::key_types::GRANDPA)]);
+				debug!(
+					target: LOG_TARGET,
+					"GRANDPA local key lookup: scheme {:?}, {} public bytes, available {}",
+					p.scheme(), p.as_ref().len(), has_keys,
+				);
+				has_keys
+			})
 			.map(|(p, _)| p.clone())
 	})
 }
@@ -1187,7 +1249,7 @@ where
 
 	let revertible = blocks.min(best_number - finalized);
 	if revertible == Zero::zero() {
-		return Ok(())
+		return Ok(());
 	}
 
 	let number = best_number - revertible;

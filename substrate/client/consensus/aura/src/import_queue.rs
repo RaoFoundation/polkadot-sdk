@@ -19,8 +19,8 @@
 //! Module implementing the logic for verifying and importing AuRa blocks.
 
 use crate::{
-	authorities, standalone::SealVerificationError, AuthorityId, CompatibilityMode, Error,
-	LOG_TARGET,
+	aura_scheme_at, authorities, standalone::SealVerificationError, AuraConsensusPair, AuthorityId,
+	CompatibilityMode, Error, PqConsensusApi, LOG_TARGET,
 };
 use codec::Codec;
 use log::{debug, info, trace};
@@ -38,7 +38,6 @@ use sp_blockchain::HeaderBackend;
 use sp_consensus::Error as ConsensusError;
 use sp_consensus_aura::{inherents::AuraInherentData, AuraApi};
 use sp_consensus_slots::Slot;
-use sp_core::crypto::Pair;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider as _};
 use sp_runtime::{
 	traits::{Block as BlockT, Header, NumberFor},
@@ -51,21 +50,26 @@ use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 /// containing the seal.
 ///
 /// This digest item will always return `Some` when used with `as_aura_seal`.
-fn check_header<C, B: BlockT, P: Pair>(
+fn check_header<C, B: BlockT, P: AuraConsensusPair>(
 	client: &C,
 	slot_now: Slot,
 	header: B::Header,
 	hash: B::Hash,
 	authorities: &[AuthorityId<P>],
 	check_for_equivocation: CheckForEquivocation,
+	scheme: crate::AuraScheme,
 ) -> Result<CheckedHeader<B::Header, (Slot, DigestItem)>, Error<B>>
 where
 	P::Public: Codec,
 	P::Signature: Codec,
 	C: sc_client_api::backend::AuxStore,
 {
-	let check_result =
-		crate::standalone::check_header_slot_and_seal::<B, P>(slot_now, header, authorities);
+	let check_result = crate::standalone::check_header_slot_and_seal::<B, P>(
+		slot_now,
+		header,
+		authorities,
+		scheme,
+	);
 
 	match check_result {
 		Ok((header, slot, seal)) => {
@@ -165,9 +169,13 @@ where
 #[async_trait::async_trait]
 impl<B: BlockT, C, P, CIDP> Verifier<B> for AuraVerifier<C, P, CIDP, NumberFor<B>>
 where
-	C: ProvideRuntimeApi<B> + Send + Sync + sc_client_api::backend::AuxStore,
-	C::Api: BlockBuilderApi<B> + AuraApi<B, AuthorityId<P>> + ApiExt<B>,
-	P: Pair,
+	C: ProvideRuntimeApi<B>
+		+ Send
+		+ Sync
+		+ sc_client_api::backend::AuxStore
+		+ sc_client_api::ExecutorProvider<B>,
+	C::Api: BlockBuilderApi<B> + AuraApi<B, AuthorityId<P>> + ApiExt<B> + PqConsensusApi<B>,
+	P: AuraConsensusPair,
 	P::Public: Codec + Debug,
 	P::Signature: Codec,
 	CIDP: CreateInherentDataProviders<B, ()> + Send + Sync,
@@ -215,6 +223,13 @@ where
 		// we add one to allow for some small drift.
 		// FIXME #1019 in the future, alter this queue to allow deferring of
 		// headers
+		let slot = crate::find_pre_digest::<B, <P as AuraConsensusPair>::Signature>(&block.header)
+			.map_err(|e| e.to_string())?;
+		let from_slot =
+			aura_scheme_at(self.client.as_ref(), parent_hash, slot).map_err(|e| e.to_string())?;
+		let public = authorities.get((*slot % authorities.len() as u64) as usize);
+		let scheme =
+			public.map_or(crate::AuraScheme::Legacy, |public| P::scheme(public, from_slot, slot));
 		let checked_header = check_header::<C, B, P>(
 			&self.client,
 			slot_now + 1,
@@ -222,6 +237,7 @@ where
 			hash,
 			&authorities[..],
 			self.check_for_equivocation,
+			scheme,
 		)
 		.map_err(|e| e.to_string())?;
 		match checked_header {
@@ -351,7 +367,10 @@ pub fn import_queue<P, Block, I, C, S, CIDP>(
 ) -> Result<DefaultImportQueue<Block>, sp_consensus::Error>
 where
 	Block: BlockT,
-	C::Api: BlockBuilderApi<Block> + AuraApi<Block, AuthorityId<P>> + ApiExt<Block>,
+	C::Api: BlockBuilderApi<Block>
+		+ AuraApi<Block, AuthorityId<P>>
+		+ ApiExt<Block>
+		+ PqConsensusApi<Block>,
 	C: 'static
 		+ ProvideRuntimeApi<Block>
 		+ BlockOf
@@ -359,9 +378,10 @@ where
 		+ Sync
 		+ AuxStore
 		+ UsageProvider<Block>
-		+ HeaderBackend<Block>,
+		+ HeaderBackend<Block>
+		+ sc_client_api::ExecutorProvider<Block>,
 	I: BlockImport<Block, Error = ConsensusError> + Send + Sync + 'static,
-	P: Pair + 'static,
+	P: AuraConsensusPair + 'static,
 	P::Public: Codec + Debug,
 	P::Signature: Codec,
 	S: sp_core::traits::SpawnEssentialNamed,

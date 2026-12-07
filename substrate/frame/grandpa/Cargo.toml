@@ -45,7 +45,16 @@ sp-keyring = { default-features = true, workspace = true }
 sp-tracing = { default-features = true, workspace = true }
 
 [features]
-default = ["std"]
+default = ["session-keys", "std"]
+# Disable this for a variable-size authority type without pallet-session.
+session-keys = [
+	"scale-info/serde",
+	"sp-application-crypto/serde",
+	"sp-consensus-grandpa/serde",
+	"sp-core/serde",
+	"sp-runtime/serde",
+	"sp-staking/serde",
+]
 std = [
 	"codec/std",
 	"frame-benchmarking?/std",

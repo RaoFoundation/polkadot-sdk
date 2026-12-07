@@ -264,8 +264,7 @@ mod tests {
 	use sc_block_builder::BlockBuilderBuilder;
 	use sc_client_api::{apply_aux, LockImportRun};
 	use sp_consensus::BlockOrigin;
-	use sp_consensus_grandpa::GRANDPA_ENGINE_ID as ID;
-	use sp_core::crypto::UncheckedFrom;
+	use sp_consensus_grandpa::{AuthorityId, GRANDPA_ENGINE_ID as ID};
 	use sp_keyring::Ed25519Keyring;
 	use substrate_test_runtime_client::{
 		runtime::{Block, Header, H256},
@@ -292,7 +291,7 @@ mod tests {
 			Decode::decode(&mut &proof.justification[..])
 				.map_err(|_| ClientError::JustificationDecode)?;
 
-		justification.verify(current_set_id, &current_authorities)?;
+		justification.verify_with_activation(current_set_id, &current_authorities, None)?;
 
 		Ok(proof)
 	}
@@ -378,12 +377,8 @@ mod tests {
 	#[test]
 	fn finality_proof_check_fails_when_proof_decode_fails() {
 		// When we can't decode proof from Vec<u8>
-		check_finality_proof::<Block>(
-			1,
-			vec![(UncheckedFrom::unchecked_from([3u8; 32]), 1u64)],
-			vec![42],
-		)
-		.unwrap_err();
+		check_finality_proof::<Block>(1, vec![(AuthorityId::from([3u8; 32]), 1u64)], vec![42])
+			.unwrap_err();
 	}
 
 	#[test]
@@ -391,7 +386,7 @@ mod tests {
 		// When decoded proof has zero length
 		check_finality_proof::<Block>(
 			1,
-			vec![(UncheckedFrom::unchecked_from([3u8; 32]), 1u64)],
+			vec![(AuthorityId::from([3u8; 32]), 1u64)],
 			Vec::<GrandpaJustification<Block>>::new().encode(),
 		)
 		.unwrap_err();
@@ -424,7 +419,7 @@ mod tests {
 
 		check_finality_proof::<Block>(
 			1,
-			vec![(UncheckedFrom::unchecked_from([3u8; 32]), 1u64)],
+			vec![(AuthorityId::from([3u8; 32]), 1u64)],
 			finality_proof.encode(),
 		)
 		.unwrap_err();

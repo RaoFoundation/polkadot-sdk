@@ -22,7 +22,9 @@ use parking_lot::RwLock;
 use sp_application_crypto::{AppCrypto, AppPair, IsWrappedBy};
 use sp_core::{
 	crypto::{ByteArray, ExposeSecret, KeyTypeId, Pair as CorePair, SecretString, VrfSecret},
-	ecdsa, ed25519, sr25519,
+	ecdsa, ed25519,
+	hashing::blake2_256,
+	sr25519,
 };
 use sp_keystore::{Error as TraitError, Keystore, KeystorePtr};
 use std::{
@@ -85,6 +87,11 @@ impl LocalKeystore {
 	/// Get the key phrase for a given public key and key type.
 	pub fn key_phrase_by_type(&self, public: &[u8], key_type: KeyTypeId) -> Result<Option<String>> {
 		self.0.read().key_phrase_by_type(public, key_type)
+	}
+
+	/// Insert an anonymous key while retaining the underlying storage error.
+	pub fn insert_anonymous(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<()> {
+		self.0.write().insert(key_type, suri, public)
 	}
 
 	fn public_keys<T: CorePair>(&self, key_type: KeyTypeId) -> Vec<T::Public> {
@@ -506,10 +513,14 @@ impl KeystoreInner {
 
 	/// Insert a new key with anonymous crypto.
 	///
-	/// Places it into the file system store, if a path is configured.
-	fn insert(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<()> {
+	/// Places it into the file system store, or retains it in the ephemeral map
+	/// when no path is configured. This mirrors typed insertion with a seed and
+	/// supports crypto implementations whose public key has no stock typed pair.
+	fn insert(&mut self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<()> {
 		if let Some(path) = self.key_file_path(public, key_type) {
-			Self::write_to_file(path, suri)?;
+			Self::write_to_file(path, suri, Some(public))?;
+		} else {
+			self.additional.insert((key_type, public.to_vec()), suri.into());
 		}
 
 		Ok(())
@@ -522,7 +533,7 @@ impl KeystoreInner {
 	fn generate_by_type<Pair: CorePair>(&mut self, key_type: KeyTypeId) -> Result<Pair> {
 		let (pair, phrase, _) = Pair::generate_with_phrase(self.password());
 		if let Some(path) = self.key_file_path(pair.public().as_slice(), key_type) {
-			Self::write_to_file(path, &phrase)?;
+			Self::write_to_file(path, &phrase, None)?;
 		} else {
 			self.insert_ephemeral_pair(&pair, &phrase, key_type);
 		}
@@ -531,7 +542,10 @@ impl KeystoreInner {
 	}
 
 	/// Write the given `data` to `file`.
-	fn write_to_file(file: PathBuf, data: &str) -> Result<()> {
+	fn write_to_file(file: PathBuf, data: &str, public: Option<&[u8]>) -> Result<()> {
+		if let Some(parent) = file.parent() {
+			fs::create_dir_all(parent)?;
+		}
 		let mut file = File::create(file)?;
 
 		#[cfg(target_family = "unix")]
@@ -540,9 +554,39 @@ impl KeystoreInner {
 			file.set_permissions(fs::Permissions::from_mode(0o600))?;
 		}
 
-		serde_json::to_writer(&file, data)?;
+		if let Some(public) = public {
+			serde_json::to_writer(&file, &(data, array_bytes::bytes2hex("0x", public)))?;
+		} else {
+			serde_json::to_writer(&file, data)?;
+		}
 		file.flush()?;
 		Ok(())
+	}
+
+	fn read_secret(file: &std::path::Path) -> Result<(String, Option<Vec<u8>>)> {
+		#[derive(serde::Deserialize)]
+		#[serde(untagged)]
+		enum StoredSecret {
+			Secret(String),
+			Anonymous(String, String),
+		}
+
+		Ok(match serde_json::from_reader(File::open(file)?)? {
+			StoredSecret::Secret(secret) => (secret, None),
+			StoredSecret::Anonymous(secret, public) => {
+				let public =
+					array_bytes::hex2bytes(&public).map_err(|_| Error::PublicKeyMismatch)?;
+				(secret, Some(public))
+			},
+		})
+	}
+
+	fn read_from_file(file: PathBuf, public: &[u8]) -> Result<String> {
+		let (secret, stored_public) = Self::read_secret(&file)?;
+		if stored_public.as_deref().is_some_and(|stored| stored != public) {
+			return Err(Error::PublicKeyMismatch)
+		}
+		Ok(secret)
 	}
 
 	/// Create a new key from seed.
@@ -571,9 +615,7 @@ impl KeystoreInner {
 		};
 
 		if path.exists() {
-			let file = File::open(path)?;
-
-			serde_json::from_reader(&file).map_err(Into::into).map(Some)
+			Self::read_from_file(path, public).map(Some)
 		} else {
 			Ok(None)
 		}
@@ -602,13 +644,26 @@ impl KeystoreInner {
 
 	/// Get the file path for the given public key and key type.
 	///
+	/// Large post-quantum public keys cannot fit in a conventional 255-byte
+	/// filename. Their digest is the filename and the complete public key is
+	/// checked against the file contents on every read.
+	///
 	/// Returns `None` if the keystore only exists in-memory and there isn't any path to provide.
 	fn key_file_path(&self, public: &[u8], key_type: KeyTypeId) -> Option<PathBuf> {
 		let mut buf = self.path.as_ref()?.clone();
 		let key_type = array_bytes::bytes2hex("", &key_type.0);
-		let key = array_bytes::bytes2hex("", public);
+		let key = if public.len() <= 110 {
+			array_bytes::bytes2hex("", public)
+		} else {
+			array_bytes::bytes2hex("", &blake2_256(public))
+		};
 		buf.push(key_type + key.as_str());
 		Some(buf)
+	}
+
+	fn stored_key_type(name: &str) -> Option<KeyTypeId> {
+		let key_type = array_bytes::hex2bytes(name.get(..8)?).ok()?;
+		Some(KeyTypeId(key_type.try_into().ok()?))
 	}
 
 	/// Returns a list of raw public keys filtered by `KeyTypeId`
@@ -627,14 +682,24 @@ impl KeystoreInner {
 
 				// skip directories and non-unicode file names (hex is unicode)
 				if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+					let Some(stored_type) = Self::stored_key_type(name) else { continue };
+					if stored_type != key_type {
+						continue
+					}
 					match array_bytes::hex2bytes(name) {
-						Ok(ref hex) if hex.len() > 4 => {
-							if hex[0..4] != key_type.0 {
-								continue
-							}
-							let public = hex[4..].to_vec();
-							public_keys.push(public);
+						Ok(ref hex) if hex.len() == 36 => match Self::read_secret(&path) {
+							Ok((_, Some(public))) => {
+								if self
+									.key_file_path(&public, key_type)
+									.is_some_and(|expected| expected == path)
+								{
+									public_keys.push(public);
+								}
+							},
+							Ok((_, None)) => public_keys.push(hex[4..].to_vec()),
+							Err(_) => continue,
 						},
+						Ok(ref hex) if hex.len() > 4 => public_keys.push(hex[4..].to_vec()),
 						_ => continue,
 					}
 				}
@@ -682,6 +747,33 @@ mod tests {
 		fn generate<Pair: AppPair>(&mut self) -> Result<Pair> {
 			self.generate_by_type::<Pair::Generic>(Pair::ID).map(Into::into)
 		}
+	}
+
+	#[test]
+	fn anonymous_insert_creates_missing_keystore_directory() {
+		let temp_dir = TempDir::new().unwrap();
+		let path = temp_dir.path().join("not-created");
+		let public = vec![42; 1313];
+		let store = LocalKeystore::open(&path, None).unwrap();
+		store.insert_anonymous(TEST_KEY_TYPE, "//Large", &public).unwrap();
+		assert!(path.is_dir());
+		assert_eq!(store.raw_public_keys(TEST_KEY_TYPE).unwrap(), vec![public]);
+	}
+
+	#[test]
+	fn oversized_anonymous_keys_survive_restart() {
+		let temp_dir = TempDir::new().unwrap();
+		let public = vec![42; 1313];
+		let store = LocalKeystore::open(temp_dir.path(), None).unwrap();
+		store.insert_anonymous(TEST_KEY_TYPE, "//Large", &public).unwrap();
+		drop(store);
+		let store = LocalKeystore::open(temp_dir.path(), None).unwrap();
+		assert_eq!(store.raw_public_keys(TEST_KEY_TYPE).unwrap(), vec![public.clone()]);
+		assert_eq!(
+			store.key_phrase_by_type(&public, TEST_KEY_TYPE).unwrap().as_deref(),
+			Some("//Large")
+		);
+		assert!(store.has_keys(&[(public, TEST_KEY_TYPE)]));
 	}
 
 	#[test]
@@ -801,7 +893,7 @@ mod tests {
 	#[test]
 	fn store_unknown_and_extract_it() {
 		let temp_dir = TempDir::new().unwrap();
-		let store = KeystoreInner::open(temp_dir.path(), None).unwrap();
+		let mut store = KeystoreInner::open(temp_dir.path(), None).unwrap();
 
 		let secret_uri = "//Alice";
 		let key_pair = sr25519::AppPair::from_string(secret_uri, None).expect("Generates key pair");

@@ -53,8 +53,8 @@ use sp_keystore::KeystorePtr;
 use sp_runtime::traits::{Block as BlockT, Hash as HashT, Header as HeaderT, NumberFor};
 
 use crate::{
-	environment::HasVoted, CatchUp, Commit, CommunicationIn, CommunicationOutH, CompactCommit,
-	Error, Message, SignedMessage, LOG_TARGET,
+	authorities::PqGrandpaActivation, environment::HasVoted, CatchUp, Commit, CommunicationIn,
+	CommunicationOutH, CompactCommit, Error, Message, SignedMessage, LOG_TARGET,
 };
 use gossip::{
 	FullCatchUpMessage, FullCommitMessage, GossipMessage, GossipValidator, PeerReport, VoteMessage,
@@ -338,6 +338,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 		set_id: SetId,
 		voters: Arc<VoterSet<AuthorityId>>,
 		has_voted: HasVoted<B::Header>,
+		pq_grandpa_from_set_id: PqGrandpaActivation,
 	) -> (impl Stream<Item = SignedMessage<B::Header>> + Unpin, OutgoingMessages<B>) {
 		self.note_round(round, set_id, &voters);
 
@@ -419,12 +420,17 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			});
 
 		let (tx, out_rx) = mpsc::channel(0);
+		let (signing_sender, signing_receiver) = spawn_slh_signing_worker::<B::Header>();
 		let outgoing = OutgoingMessages::<B> {
 			keystore,
+			pq_grandpa_from_set_id,
 			round: round.0,
 			set_id: set_id.0,
 			network: self.gossip_engine.clone(),
 			sender: tx,
+			signing_sender: Some(signing_sender),
+			signing_receiver,
+			pending_slh_signature: false,
 			has_voted,
 			telemetry: self.telemetry.clone(),
 		};
@@ -443,6 +449,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 		set_id: SetId,
 		voters: Arc<VoterSet<AuthorityId>>,
 		is_voter: bool,
+		pq_grandpa_from_set_id: PqGrandpaActivation,
 	) -> (
 		impl Stream<Item = CommunicationIn<B>>,
 		impl Sink<CommunicationOutH<B, B::Hash>, Error = Error> + Unpin,
@@ -452,6 +459,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			voters.iter().map(|(v, _)| v.clone()).collect(),
 			|to, neighbor| self.neighbor_sender.send(to, neighbor),
 		);
+		self.validator.set_pq_grandpa_from_set_id(pq_grandpa_from_set_id);
 
 		let topic = global_topic::<B>(set_id.0);
 		let incoming = incoming_global(
@@ -461,12 +469,14 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			self.validator.clone(),
 			self.neighbor_sender.clone(),
 			self.telemetry.clone(),
+			pq_grandpa_from_set_id,
 		);
 
 		let outgoing = CommitsOut::<B>::new(
 			self.gossip_engine.clone(),
 			set_id.0,
 			is_voter,
+			pq_grandpa_from_set_id,
 			self.validator.clone(),
 			self.neighbor_sender.clone(),
 			self.telemetry.clone(),
@@ -543,9 +553,11 @@ fn incoming_global<B: BlockT>(
 	gossip_validator: Arc<GossipValidator<B>>,
 	neighbor_sender: periodic::NeighborPacketSender<B>,
 	telemetry: Option<TelemetryHandle>,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 ) -> impl Stream<Item = CommunicationIn<B>> {
 	let process_commit = {
 		let telemetry = telemetry.clone();
+		let pq_grandpa_from_set_id = pq_grandpa_from_set_id;
 		move |msg: FullCommitMessage<B>,
 		      mut notification: sc_network_gossip::TopicNotification,
 		      gossip_engine: &Arc<Mutex<GossipEngine<B>>>,
@@ -565,11 +577,16 @@ fn incoming_global<B: BlockT>(
 				);
 			}
 
+			if !pq_grandpa_from_set_id.is_available() {
+				return None
+			}
+
 			if let Err(cost) = check_compact_commit::<B>(
 				&msg.message,
 				voters,
 				msg.round,
 				msg.set_id,
+				pq_grandpa_from_set_id,
 				telemetry.as_ref(),
 			) {
 				if let Some(who) = notification.sender {
@@ -622,8 +639,17 @@ fn incoming_global<B: BlockT>(
 		let gossip_validator = gossip_validator.clone();
 		let gossip_engine = gossip_engine.clone();
 
-		if let Err(cost) = check_catch_up::<B>(&msg.message, voters, msg.set_id, telemetry.clone())
-		{
+		if !pq_grandpa_from_set_id.is_available() {
+			return None
+		}
+
+		if let Err(cost) = check_catch_up::<B>(
+			&msg.message,
+			voters,
+			msg.set_id,
+			pq_grandpa_from_set_id,
+			telemetry.clone(),
+		) {
 			if let Some(who) = notification.sender {
 				gossip_engine.lock().report(who, cost);
 			}
@@ -651,9 +677,12 @@ fn incoming_global<B: BlockT>(
 		.clone()
 		.lock()
 		.messages_for(topic)
-		.filter_map(|notification| {
+		.filter_map(move |notification| {
 			// this could be optimized by decoding piecewise.
-			let decoded = GossipMessage::<B>::decode_all(&mut &notification.message[..]);
+			let decoded = GossipMessage::<B>::decode_with_legacy(
+				&notification.message,
+				pq_grandpa_from_set_id,
+			);
 			if let Err(ref e) = decoded {
 				trace!(
 					target: LOG_TARGET,
@@ -712,10 +741,100 @@ pub(crate) struct OutgoingMessages<Block: BlockT> {
 	round: RoundNumber,
 	set_id: SetIdNumber,
 	keystore: Option<LocalIdKeystore>,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 	sender: mpsc::Sender<SignedMessage<Block::Header>>,
+	signing_sender: Option<std::sync::mpsc::Sender<SigningRequest<Block::Header>>>,
+	signing_receiver: mpsc::UnboundedReceiver<SigningResponse<Block::Header>>,
+	pending_slh_signature: bool,
 	network: Arc<Mutex<GossipEngine<Block>>>,
 	has_voted: HasVoted<Block::Header>,
 	telemetry: Option<TelemetryHandle>,
+}
+
+struct SigningRequest<Header: sp_runtime::traits::Header> {
+	keystore: KeystorePtr,
+	message: Message<Header>,
+	public: AuthorityId,
+	round: RoundNumber,
+	set_id: SetIdNumber,
+}
+
+type SigningResponse<Header> =
+	(<Header as sp_runtime::traits::Header>::Hash, Result<SignedMessage<Header>, Error>);
+
+fn spawn_slh_signing_worker<Header: sp_runtime::traits::Header>() -> (
+	std::sync::mpsc::Sender<SigningRequest<Header>>,
+	mpsc::UnboundedReceiver<SigningResponse<Header>>,
+) {
+	let (request_tx, request_rx) = std::sync::mpsc::channel::<SigningRequest<Header>>();
+	let (response_tx, response_rx) = mpsc::unbounded::<SigningResponse<Header>>();
+	std::thread::Builder::new()
+		.name("grandpa-slh-signer".into())
+		.spawn(move || {
+			while let Ok(request) = request_rx.recv() {
+				let target_hash = *request.message.target().0;
+				debug!(
+					target: LOG_TARGET,
+					"Starting PQ GRANDPA signature for round {} targeting {:?}",
+					request.round, target_hash,
+				);
+				let result = sp_consensus_grandpa::sign_message_with_activation(
+					request.keystore,
+					request.message,
+					request.public,
+					request.round,
+					request.set_id,
+					Some(request.set_id),
+				)
+				.ok_or_else(|| {
+					Error::Signing(format!(
+						"Failed to sign GRANDPA vote for round {} targeting {:?}",
+						request.round, target_hash
+					))
+				});
+				debug!(
+					target: LOG_TARGET,
+					"Finished PQ GRANDPA signature for round {} targeting {:?}: {}",
+					request.round,
+					target_hash,
+					if result.is_ok() { "success" } else { "failed" },
+				);
+				if response_tx.unbounded_send((target_hash, result)).is_err() {
+					break
+				}
+			}
+		})
+		.expect("creating the GRANDPA SLH signing thread must succeed");
+	(request_tx, response_rx)
+}
+
+impl<Block: BlockT> OutgoingMessages<Block> {
+	fn announce_signed(&mut self, signed: SignedMessage<Block::Header>, target_hash: Block::Hash) {
+		let message = GossipMessage::Vote(VoteMessage::<Block> {
+			message: signed,
+			round: Round(self.round),
+			set_id: SetId(self.set_id),
+		});
+
+		debug!(
+			target: LOG_TARGET,
+			"Announcing block {} to peers which we voted on in round {} in set {}",
+			target_hash,
+			self.round,
+			self.set_id,
+		);
+
+		telemetry!(
+			self.telemetry;
+			CONSENSUS_DEBUG;
+			"afg.announcing_blocks_to_voted_peers";
+			"block" => ?target_hash, "round" => ?self.round, "set_id" => ?self.set_id,
+		);
+
+		self.network.lock().announce(target_hash, None);
+		let topic = round_topic::<Block>(self.round, self.set_id);
+		self.network.lock().gossip_message(topic, message.encode(), false);
+	}
 }
 
 impl<B: BlockT> Unpin for OutgoingMessages<B> {}
@@ -724,18 +843,49 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 	type Error = Error;
 
 	fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-		Sink::poll_ready(Pin::new(&mut self.sender), cx).map(|elem| {
-			elem.map_err(|e| {
-				Error::Network(format!("Failed to poll_ready channel sender: {:?}", e))
-			})
-		})
+		loop {
+			if self.pending_slh_signature {
+				match self.signing_receiver.poll_next_unpin(cx) {
+					Poll::Ready(Some((target_hash, signed))) => {
+						debug!(
+							target: LOG_TARGET,
+							"Received PQ GRANDPA signature for round {} targeting {:?}",
+							self.round, target_hash,
+						);
+						self.pending_slh_signature = false;
+						let signed = signed?;
+						self.announce_signed(signed.clone(), target_hash);
+						self.sender.start_send(signed).map_err(|e| {
+							Error::Network(format!(
+								"Failed to start_send on channel sender: {:?}",
+								e
+							))
+						})?;
+					},
+					Poll::Ready(None) =>
+						return Poll::Ready(Err(Error::Signing(
+							"GRANDPA SLH signing worker stopped".into(),
+						))),
+					Poll::Pending => return Poll::Pending,
+				}
+			}
+
+			match Sink::poll_ready(Pin::new(&mut self.sender), cx) {
+				Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
+				Poll::Ready(Err(e)) =>
+					return Poll::Ready(Err(Error::Network(format!(
+						"Failed to poll_ready channel sender: {:?}",
+						e
+					)))),
+				Poll::Pending => return Poll::Pending,
+			}
+		}
 	}
 
 	fn start_send(
 		mut self: Pin<&mut Self>,
 		mut msg: Message<Block::Header>,
 	) -> Result<(), Self::Error> {
-		// if we've voted on this round previously under the same key, send that vote instead
 		match &mut msg {
 			finality_grandpa::Message::PrimaryPropose(ref mut vote) => {
 				if let Some(propose) = self.has_voted.propose() {
@@ -754,70 +904,81 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 			},
 		}
 
-		// when locals exist, sign messages on import
-		if let Some(ref keystore) = self.keystore {
-			let target_hash = *(msg.target().0);
-			let signed = sp_consensus_grandpa::sign_message(
-				keystore.keystore(),
-				msg,
-				keystore.local_id().clone(),
-				self.round,
-				self.set_id,
-			)
-			.ok_or_else(|| {
-				Error::Signing(format!(
-					"Failed to sign GRANDPA vote for round {} targeting {:?}",
-					self.round, target_hash
-				))
-			})?;
+		let Some(keystore) = self.keystore.as_ref() else { return Ok(()) };
+		// The exact signed pre-501 vote cannot be recovered. Do not sign a new
+		// vote for this round: even a seemingly identical choice can differ.
+		if matches!(self.has_voted, HasVoted::LegacyYes(_)) {
+			return Ok(())
+		}
+		if !self.pq_grandpa_from_set_id.is_available() {
+			return Err(Error::Signing(
+				"Cannot sign GRANDPA vote while PQ activation is unavailable".into(),
+			))
+		}
 
-			let message = GossipMessage::Vote(VoteMessage::<Block> {
-				message: signed.clone(),
-				round: Round(self.round),
-				set_id: SetId(self.set_id),
-			});
-
+		if sp_consensus_grandpa::slh_grandpa_enabled(
+			self.set_id,
+			self.pq_grandpa_from_set_id.value(),
+		) {
+			let request = SigningRequest {
+				keystore: keystore.keystore(),
+				message: msg,
+				public: keystore.local_id().clone(),
+				round: self.round,
+				set_id: self.set_id,
+			};
 			debug!(
 				target: LOG_TARGET,
-				"Announcing block {} to peers which we voted on in round {} in set {}",
-				target_hash,
+				"Queueing PQ GRANDPA signature for round {} targeting {:?}",
 				self.round,
-				self.set_id,
+				request.message.target().0,
 			);
+			self.pending_slh_signature = true;
+			self.signing_sender
+				.as_ref()
+				.expect("SLH signing worker is created for every outgoing sink; qed")
+				.send(request)
+				.map_err(|_| Error::Signing("GRANDPA SLH signing worker stopped".into()))?;
+			return Ok(())
+		}
 
-			telemetry!(
-				self.telemetry;
-				CONSENSUS_DEBUG;
-				"afg.announcing_blocks_to_voted_peers";
-				"block" => ?target_hash, "round" => ?self.round, "set_id" => ?self.set_id,
-			);
-
-			// announce the block we voted on to our peers.
-			self.network.lock().announce(target_hash, None);
-
-			// propagate the message to peers
-			let topic = round_topic::<Block>(self.round, self.set_id);
-			self.network.lock().gossip_message(topic, message.encode(), false);
-
-			// forward the message to the inner sender.
-			return self.sender.start_send(signed).map_err(|e| {
-				Error::Network(format!("Failed to start_send on channel sender: {:?}", e))
-			})
-		};
-
-		Ok(())
+		let target_hash = *(msg.target().0);
+		let signed = sp_consensus_grandpa::sign_message(
+			keystore.keystore(),
+			msg,
+			keystore.local_id().clone(),
+			self.round,
+			self.set_id,
+		)
+		.ok_or_else(|| {
+			Error::Signing(format!(
+				"Failed to sign GRANDPA vote for round {} targeting {:?}",
+				self.round, target_hash
+			))
+		})?;
+		self.announce_signed(signed.clone(), target_hash);
+		self.sender
+			.start_send(signed)
+			.map_err(|e| Error::Network(format!("Failed to start_send on channel sender: {:?}", e)))
 	}
 
-	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-		Poll::Ready(Ok(()))
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
+		match self.as_mut().poll_ready(cx) {
+			Poll::Ready(Ok(())) => Sink::poll_flush(Pin::new(&mut self.sender), cx)
+				.map_err(|e| Error::Network(format!("Failed to flush channel sender: {:?}", e))),
+			Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-		Sink::poll_close(Pin::new(&mut self.sender), cx).map(|elem| {
-			elem.map_err(|e| {
+		match self.as_mut().poll_flush(cx) {
+			Poll::Ready(Ok(())) => Sink::poll_close(Pin::new(&mut self.sender), cx).map_err(|e| {
 				Error::Network(format!("Failed to poll_close channel sender: {:?}", e))
-			})
-		})
+			}),
+			Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 }
 
@@ -828,6 +989,7 @@ fn check_compact_commit<Block: BlockT>(
 	voters: &VoterSet<AuthorityId>,
 	round: Round,
 	set_id: SetId,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 	telemetry: Option<&TelemetryHandle>,
 ) -> Result<(), ReputationChange> {
 	// 4f + 1 = equivocations from f voters.
@@ -858,12 +1020,13 @@ fn check_compact_commit<Block: BlockT>(
 		use crate::communication::gossip::Misbehavior;
 		use finality_grandpa::Message as GrandpaMessage;
 
-		if !sp_consensus_grandpa::check_message_signature_with_buffer(
+		if !sp_consensus_grandpa::check_message_signature_with_activation_and_buffer(
 			&GrandpaMessage::Precommit(precommit.clone()),
 			id,
 			sig,
 			round.0,
 			set_id.0,
+			pq_grandpa_from_set_id.value(),
 			&mut buf,
 		) {
 			debug!(target: LOG_TARGET, "Bad commit message signature {}", id);
@@ -893,6 +1056,7 @@ fn check_catch_up<Block: BlockT>(
 	msg: &CatchUp<Block::Header>,
 	voters: &VoterSet<AuthorityId>,
 	set_id: SetId,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 	telemetry: Option<TelemetryHandle>,
 ) -> Result<(), ReputationChange> {
 	// 4f + 1 = equivocations from f voters.
@@ -937,6 +1101,7 @@ fn check_catch_up<Block: BlockT>(
 		messages: I,
 		round: RoundNumber,
 		set_id: SetIdNumber,
+		pq_grandpa_from_set_id: PqGrandpaActivation,
 		mut signatures_checked: usize,
 		buf: &mut Vec<u8>,
 		telemetry: Option<TelemetryHandle>,
@@ -950,8 +1115,14 @@ fn check_catch_up<Block: BlockT>(
 		for (msg, id, sig) in messages {
 			signatures_checked += 1;
 
-			if !sp_consensus_grandpa::check_message_signature_with_buffer(
-				&msg, id, sig, round, set_id, buf,
+			if !sp_consensus_grandpa::check_message_signature_with_activation_and_buffer(
+				&msg,
+				id,
+				sig,
+				round,
+				set_id,
+				pq_grandpa_from_set_id.value(),
+				buf,
 			) {
 				debug!(target: LOG_TARGET, "Bad catch up message signature {}", id);
 				telemetry!(
@@ -982,6 +1153,7 @@ fn check_catch_up<Block: BlockT>(
 		}),
 		msg.round_number,
 		set_id.0,
+		pq_grandpa_from_set_id,
 		0,
 		&mut buf,
 		telemetry.clone(),
@@ -998,6 +1170,7 @@ fn check_catch_up<Block: BlockT>(
 		}),
 		msg.round_number,
 		set_id.0,
+		pq_grandpa_from_set_id,
 		signatures_checked,
 		&mut buf,
 		telemetry,
@@ -1011,6 +1184,7 @@ struct CommitsOut<Block: BlockT> {
 	network: Arc<Mutex<GossipEngine<Block>>>,
 	set_id: SetId,
 	is_voter: bool,
+	pq_grandpa_from_set_id: PqGrandpaActivation,
 	gossip_validator: Arc<GossipValidator<Block>>,
 	neighbor_sender: periodic::NeighborPacketSender<Block>,
 	telemetry: Option<TelemetryHandle>,
@@ -1022,6 +1196,7 @@ impl<Block: BlockT> CommitsOut<Block> {
 		network: Arc<Mutex<GossipEngine<Block>>>,
 		set_id: SetIdNumber,
 		is_voter: bool,
+		pq_grandpa_from_set_id: PqGrandpaActivation,
 		gossip_validator: Arc<GossipValidator<Block>>,
 		neighbor_sender: periodic::NeighborPacketSender<Block>,
 		telemetry: Option<TelemetryHandle>,
@@ -1030,6 +1205,7 @@ impl<Block: BlockT> CommitsOut<Block> {
 			network,
 			set_id: SetId(set_id),
 			is_voter,
+			pq_grandpa_from_set_id,
 			gossip_validator,
 			neighbor_sender,
 			telemetry,
@@ -1091,7 +1267,10 @@ impl<Block: BlockT> Sink<(RoundNumber, Commit<Block::Header>)> for CommitsOut<Bl
 			commit.target_number,
 			|to, neighbor| self.neighbor_sender.send(to, neighbor),
 		);
-		self.network.lock().gossip_message(topic, message.encode(), false);
+		let encoded = message.encode_with_legacy(self.pq_grandpa_from_set_id).map_err(|error| {
+			Error::Network(format!("cannot encode GRANDPA commit for its set: {error}"))
+		})?;
+		self.network.lock().gossip_message(topic, encoded, false);
 
 		Ok(())
 	}

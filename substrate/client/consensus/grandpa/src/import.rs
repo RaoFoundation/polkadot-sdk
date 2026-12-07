@@ -25,14 +25,14 @@ use std::{
 	sync::Arc,
 };
 
-use sc_client_api::{backend::Backend, utils::is_descendent_of};
+use sc_client_api::{backend::Backend, utils::is_descendent_of, CallExecutor};
 use sc_consensus::{
 	shared_data::{SharedDataLocked, SharedDataLockedUpgradable},
 	BlockCheckParams, BlockImport, BlockImportParams, ImportResult, JustificationImport,
 };
 use sc_telemetry::TelemetryHandle;
 use sc_utils::mpsc::TracingUnboundedSender;
-use sp_api::{Core, RuntimeApiInfo};
+use sp_api::{ApiExt, Core, RuntimeApiInfo};
 use sp_blockchain::BlockStatus;
 use sp_consensus::{BlockOrigin, Error as ConsensusError, SelectChain};
 use sp_consensus_grandpa::{
@@ -102,6 +102,7 @@ where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
+	Client::Api: sp_api::ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 	SC: SelectChain<Block>,
 {
 	type Error = ConsensusError;
@@ -202,6 +203,43 @@ impl<Block: BlockT> Drop for PendingSetChanges<Block> {
 	}
 }
 
+/// Decode a scheduled or forced change emitted by a legacy GRANDPA runtime.
+pub fn find_legacy_change<N: codec::Codec>(
+	header: &impl HeaderT,
+	forced: bool,
+) -> Option<(Option<N>, ScheduledChange<N>)> {
+	header.digest().convert_first(|log| {
+		let (id, item) = log.as_consensus()?;
+		if id != GRANDPA_ENGINE_ID {
+			return None
+		}
+		let mut input = &item[..];
+		let kind = u8::decode(&mut input).ok()?;
+		let (median, list) = if kind == 1 {
+			(
+				None,
+				subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities_from(
+					&mut input,
+				)?,
+			)
+		} else if kind == 2 && forced {
+			(
+				Some(codec::Decode::decode(&mut input).ok()?),
+				subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities_from(
+					&mut input,
+				)?,
+			)
+		} else {
+			return None
+		};
+		let delay = codec::Decode::decode(&mut input).ok()?;
+		if !input.is_empty() {
+			return None
+		}
+		Some((median, ScheduledChange { next_authorities: list, delay }))
+	})
+}
+
 /// Checks the given header for a consensus digest signalling a **standard** scheduled change and
 /// extracts it.
 pub fn find_scheduled_change<B: BlockT>(
@@ -241,7 +279,9 @@ where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
-	Client::Api: GrandpaApi<Block>,
+	Client::Api: GrandpaApi<Block>
+		+ sp_api::ApiExt<Block>
+		+ sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 	for<'a> &'a Client: BlockImport<Block, Error = ConsensusError>,
 {
 	fn skip_block_justifications(&self, hash: &Block::Hash) -> bool {
@@ -262,7 +302,19 @@ where
 		}
 
 		// check for forced change.
-		if let Some((median_last_finalized, change)) = find_forced_change::<Block>(header) {
+		let legacy = !self
+			.inner
+			.runtime_api()
+			.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
+				*header.parent_hash(),
+			)
+			.ok()?;
+		if let Some((median_last_finalized, change)) = if legacy {
+			find_legacy_change::<NumberFor<Block>>(header, true)
+				.and_then(|(median, change)| median.map(|m| (m, change)))
+		} else {
+			find_forced_change::<Block>(header)
+		} {
 			return Some(PendingChange {
 				next_authorities: change.next_authorities,
 				delay: change.delay,
@@ -273,7 +325,11 @@ where
 		}
 
 		// check normal scheduled change.
-		let change = find_scheduled_change::<Block>(header)?;
+		let change = if legacy {
+			find_legacy_change::<NumberFor<Block>>(header, false).map(|(_, change)| change)?
+		} else {
+			find_scheduled_change::<Block>(header)?
+		};
 		Some(PendingChange {
 			next_authorities: change.next_authorities,
 			delay: change.delay,
@@ -311,7 +367,8 @@ where
 
 			fn consume(
 				mut self,
-			) -> Option<(AuthoritySet<H, N>, SharedDataLocked<'a, AuthoritySet<H, N>>)> {
+			) -> Option<(AuthoritySet<H, N>, SharedDataLocked<'a, AuthoritySet<H, N>>)>
+			{
 				self.old
 					.take()
 					.map(|old| (old, self.guard.take().expect("only taken on deconstruction; qed")))
@@ -530,11 +587,30 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
-						let authorities = self
+						let legacy = !self
 							.inner
 							.runtime_api()
-							.grandpa_authorities(hash)
+							.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(hash)
 							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+						let authorities = if legacy {
+							let raw = self
+								.inner
+								.executor()
+								.call(
+									hash,
+									"GrandpaApi_grandpa_authorities",
+									&[],
+									sp_api::CallContext::Offchain,
+								)
+								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+							subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(&raw)
+								.ok_or(ConsensusError::InvalidAuthoritiesSet)?
+						} else {
+							self.inner
+								.runtime_api()
+								.grandpa_authorities(hash)
+								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+						};
 						let set_id = self.current_set_id(hash)?;
 						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
 						crate::aux_schema::update_authority_set::<Block, _, _>(
@@ -565,7 +641,9 @@ where
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
-	Client::Api: GrandpaApi<Block>,
+	Client::Api: GrandpaApi<Block>
+		+ sp_api::ApiExt<Block>
+		+ sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 	for<'a> &'a Client: BlockImport<Block, Error = ConsensusError>,
 	SC: Send + Sync,
 {
@@ -821,6 +899,7 @@ impl<BE, Block: BlockT, Client, SC> GrandpaBlockImport<BE, Block, Client, SC>
 where
 	BE: Backend<Block>,
 	Client: ClientForGrandpa<Block, BE>,
+	Client::Api: sp_api::ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 {
 	/// Import a block justification and finalize the block.
@@ -844,11 +923,26 @@ where
 			return Ok(())
 		}
 
-		let justification = GrandpaJustification::decode_and_verify_finalizes(
+		let header = self
+			.inner
+			.header(hash)
+			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+			.ok_or_else(|| {
+				ConsensusError::ClientImport("Missing header for GRANDPA justification".into())
+			})?;
+		let activation = crate::pq_grandpa_from_set_id::<Block, Client>(
+			&*self.inner,
+			if number.is_zero() { hash } else { *header.parent_hash() },
+		)
+		.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+		self.authority_set.set_pq_grandpa_from_set_id(activation);
+
+		let justification = GrandpaJustification::decode_and_verify_finalizes_with_activation(
 			&justification.1,
 			(hash, number),
 			self.authority_set.set_id(),
 			&self.authority_set.current_authorities(),
+			activation.value(),
 		);
 
 		let justification = match justification {

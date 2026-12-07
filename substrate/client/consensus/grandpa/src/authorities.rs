@@ -31,6 +31,25 @@ use sp_consensus_grandpa::{AuthorityId, AuthorityList};
 
 use crate::{SetId, LOG_TARGET};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PqGrandpaActivation {
+	Legacy(Option<SetId>),
+	Unavailable,
+}
+
+impl PqGrandpaActivation {
+	pub(crate) fn value(self) -> Option<SetId> {
+		match self {
+			Self::Legacy(activation) => activation,
+			Self::Unavailable => None,
+		}
+	}
+
+	pub(crate) fn is_available(self) -> bool {
+		!matches!(self, Self::Unavailable)
+	}
+}
+
 /// Error type returned on operations on the `AuthoritySet`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error<N, E> {
@@ -71,6 +90,7 @@ impl<N, E: std::error::Error> From<E> for Error<N, E> {
 pub struct SharedAuthoritySet<H, N> {
 	inner: SharedData<AuthoritySet<H, N>>,
 	warp_sync_authority_set: SharedData<Option<WarpSyncAuthoritySet<H>>>,
+	pq_grandpa_from_set_id: SharedData<PqGrandpaActivation>,
 }
 
 #[derive(Clone)]
@@ -85,6 +105,7 @@ impl<H, N> Clone for SharedAuthoritySet<H, N> {
 		SharedAuthoritySet {
 			inner: self.inner.clone(),
 			warp_sync_authority_set: self.warp_sync_authority_set.clone(),
+			pq_grandpa_from_set_id: self.pq_grandpa_from_set_id.clone(),
 		}
 	}
 }
@@ -125,6 +146,14 @@ impl<H, N> SharedAuthoritySet<H, N> {
 
 	pub(crate) fn clear_warp_sync_authority_set(&self) {
 		*self.warp_sync_authority_set.shared_data() = None;
+	}
+
+	pub(crate) fn set_pq_grandpa_from_set_id(&self, activation: PqGrandpaActivation) {
+		*self.pq_grandpa_from_set_id.shared_data() = activation;
+	}
+
+	pub(crate) fn pq_grandpa_from_set_id(&self) -> PqGrandpaActivation {
+		*self.pq_grandpa_from_set_id.shared_data()
 	}
 }
 
@@ -169,6 +198,7 @@ impl<H, N> From<AuthoritySet<H, N>> for SharedAuthoritySet<H, N> {
 		SharedAuthoritySet {
 			inner: SharedData::new(set),
 			warp_sync_authority_set: SharedData::new(None),
+			pq_grandpa_from_set_id: SharedData::new(PqGrandpaActivation::Legacy(None)),
 		}
 	}
 }
@@ -252,6 +282,60 @@ where
 			pending_standard_changes,
 			pending_forced_changes,
 			authority_set_changes,
+		})
+	}
+
+	/// Decode a pre-501 authority set with raw 32-byte authority IDs.
+	pub(crate) fn decode_legacy(bytes: &[u8]) -> Result<Self, codec::Error>
+	where
+		H: codec::Decode,
+		N: codec::Decode,
+	{
+		use codec::{Decode, DecodeAll};
+		#[derive(Decode)]
+		struct LegacyPendingChange<H, N> {
+			next_authorities: Vec<([u8; 32], u64)>,
+			delay: N,
+			canon_height: N,
+			canon_hash: H,
+			delay_kind: DelayKind<N>,
+		}
+		#[derive(Decode)]
+		struct LegacyAuthoritySet<H, N> {
+			current_authorities: Vec<([u8; 32], u64)>,
+			set_id: SetId,
+			pending_standard_changes: ForkTree<H, N, LegacyPendingChange<H, N>>,
+			pending_forced_changes: Vec<LegacyPendingChange<H, N>>,
+			authority_set_changes: AuthoritySetChanges<N>,
+		}
+		let legacy = LegacyAuthoritySet::<H, N>::decode_all(&mut &bytes[..])?;
+		let convert = |change: LegacyPendingChange<H, N>| PendingChange {
+			next_authorities: change
+				.next_authorities
+				.into_iter()
+				.map(|(id, weight)| (AuthorityId::Legacy(id), weight))
+				.collect(),
+			delay: change.delay,
+			canon_height: change.canon_height,
+			canon_hash: change.canon_hash,
+			delay_kind: change.delay_kind,
+		};
+		Ok(Self {
+			current_authorities: legacy
+				.current_authorities
+				.into_iter()
+				.map(|(id, weight)| (AuthorityId::Legacy(id), weight))
+				.collect(),
+			set_id: legacy.set_id,
+			pending_standard_changes: legacy
+				.pending_standard_changes
+				.map(&mut |_, _, change| convert(change)),
+			pending_forced_changes: legacy
+				.pending_forced_changes
+				.into_iter()
+				.map(convert)
+				.collect(),
+			authority_set_changes: legacy.authority_set_changes,
 		})
 	}
 
@@ -853,10 +937,7 @@ impl<N: Ord + Clone> AuthoritySetChanges<N> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use sp_core::{
-		crypto::{ByteArray, UncheckedFrom},
-		H256,
-	};
+	use sp_core::{crypto::ByteArray, H256};
 
 	fn static_is_descendent_of<A>(value: bool) -> impl Fn(&A, &A) -> Result<bool, std::io::Error> {
 		move |_, _| Ok(value)
@@ -1631,8 +1712,7 @@ mod tests {
 		);
 
 		let mut authority_set =
-			AuthoritySet::<(), u64>::genesis(vec![(AuthorityId::unchecked_from([1; 32]), 5)])
-				.unwrap();
+			AuthoritySet::<(), u64>::genesis(vec![(AuthorityId::from([1; 32]), 5)]).unwrap();
 
 		let invalid_change_empty_authorities = PendingChange {
 			next_authorities: vec![],

@@ -24,7 +24,7 @@ use std::{
 	time::Duration,
 };
 
-use codec::{Decode, Encode};
+use codec::{Decode, DecodeAll, Encode};
 use finality_grandpa::{
 	round::State as RoundState, voter, voter_set::VoterSet, BlockNumberOps, Error as GrandpaError,
 };
@@ -50,7 +50,7 @@ use sp_consensus_grandpa::{
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero};
 
 use crate::{
-	authorities::{AuthoritySet, SharedAuthoritySet},
+	authorities::{AuthoritySet, PqGrandpaActivation, SharedAuthoritySet},
 	communication::{Network as NetworkT, Syncing as SyncingT},
 	justification::GrandpaJustification,
 	local_authority_id,
@@ -114,6 +114,51 @@ impl<Block: BlockT> Decode for CompletedRounds<Block> {
 }
 
 impl<Block: BlockT> CompletedRounds<Block> {
+	fn decode_legacy(input: &mut &[u8]) -> Result<Self, codec::Error> {
+		#[derive(Decode)]
+		struct LegacySignedMessage<Header: HeaderT> {
+			message: crate::Message<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Decode)]
+		struct LegacyCompletedRound<Block: BlockT> {
+			number: RoundNumber,
+			state: RoundState<Block::Hash, NumberFor<Block>>,
+			base: (Block::Hash, NumberFor<Block>),
+			votes: Vec<LegacySignedMessage<Block::Header>>,
+		}
+		#[derive(Decode)]
+		struct LegacyCompletedRounds<Block: BlockT> {
+			rounds: Vec<LegacyCompletedRound<Block>>,
+			set_id: SetId,
+			voters: Vec<[u8; 32]>,
+		}
+		let legacy = LegacyCompletedRounds::<Block>::decode(input)?;
+		Ok(Self {
+			rounds: legacy
+				.rounds
+				.into_iter()
+				.map(|round| CompletedRound {
+					number: round.number,
+					state: round.state,
+					base: round.base,
+					votes: round
+						.votes
+						.into_iter()
+						.map(|vote| SignedMessage::<Block::Header> {
+							message: vote.message,
+							signature: sp_core::ed25519::Signature::from_raw(vote.signature).into(),
+							id: AuthorityId::Legacy(vote.id),
+						})
+						.collect(),
+				})
+				.collect(),
+			set_id: legacy.set_id,
+			voters: legacy.voters.into_iter().map(AuthorityId::Legacy).collect(),
+		})
+	}
+
 	/// Create a new completed rounds tracker with NUM_LAST_COMPLETED_ROUNDS capacity.
 	pub(crate) fn new(
 		genesis: CompletedRound<Block>,
@@ -190,6 +235,65 @@ pub enum VoterSetState<Block: BlockT> {
 }
 
 impl<Block: BlockT> VoterSetState<Block> {
+	/// Decode persisted voter state, including a pre-501 current-round cache.
+	/// Old signed votes are replaced by opaque already-voted markers, preventing
+	/// duplicate votes after restart; authority sets and completed rounds are unchanged.
+	/// Exact unsigned legacy vote payloads are returned separately for replay.
+	pub(crate) fn decode_with_legacy(
+		bytes: &[u8],
+	) -> Result<(Self, BTreeMap<RoundNumber, Vote<Block::Header>>), codec::Error> {
+		if let Ok(state) = Self::decode_all(&mut &bytes[..]) {
+			return Ok((state, BTreeMap::new()));
+		}
+		let mut input = bytes;
+		let signed_result =
+			Self::decode_legacy_current_rounds(&mut input, true).and_then(|state| {
+				if input.is_empty() {
+					Ok(state)
+				} else {
+					Err("trailing bytes after legacy GRANDPA voter state".into())
+				}
+			});
+		if let Ok((state, _)) = signed_result {
+			return Ok((state, BTreeMap::new()));
+		}
+		let mut input = bytes;
+		let state = Self::decode_legacy_current_rounds(&mut input, false)?;
+		if !input.is_empty() {
+			return Err("trailing bytes after legacy GRANDPA voter state".into());
+		}
+		Ok(state)
+	}
+
+	fn decode_legacy_current_rounds(
+		input: &mut &[u8],
+		signed_votes: bool,
+	) -> Result<(Self, BTreeMap<RoundNumber, Vote<Block::Header>>), codec::Error> {
+		let variant = u8::decode(input)?;
+		let completed_rounds = CompletedRounds::decode_legacy(input)?;
+		match variant {
+			0 => {
+				let count = codec::Compact::<u32>::decode(input)?.0 as usize;
+				if input.len() < count.checked_mul(9).ok_or("legacy round count overflow")? {
+					return Err("not enough data for legacy GRANDPA current rounds".into());
+				}
+				let mut current_rounds = CurrentRounds::<Block>::new();
+				let mut legacy_votes = BTreeMap::new();
+				for _ in 0..count {
+					let round = RoundNumber::decode(input)?;
+					let (vote, replay) = decode_legacy_vote(input, signed_votes)?;
+					if let Some(replay) = replay {
+						legacy_votes.insert(round, replay);
+					}
+					current_rounds.insert(round, vote);
+				}
+				Ok((Self::Live { completed_rounds, current_rounds }, legacy_votes))
+			},
+			1 => Ok((Self::Paused { completed_rounds }, BTreeMap::new())),
+			_ => Err("invalid legacy voter set state variant".into()),
+		}
+	}
+
 	/// Create a new live VoterSetState with round 0 as a completed round using
 	/// the given genesis state and the given authorities. Round 1 is added as a
 	/// current round (with state `HasVoted::No`).
@@ -238,7 +342,9 @@ impl<Block: BlockT> VoterSetState<Block> {
 	/// below it cannot become live again, regardless of whether they contain a
 	/// persisted vote.
 	pub(crate) fn remove_stale_current_rounds(&mut self) -> usize {
-		let VoterSetState::Live { completed_rounds, current_rounds } = self else { return 0 };
+		let VoterSetState::Live { completed_rounds, current_rounds } = self else {
+			return 0;
+		};
 
 		let last_completed = completed_rounds.last().number;
 		let previous_len = current_rounds.len();
@@ -274,6 +380,9 @@ pub enum HasVoted<Header: HeaderT> {
 	No,
 	/// Has voted in this round.
 	Yes(AuthorityId, Vote<Header>),
+	/// A pre-501 vote whose signed payload cannot be decoded with the new codec.
+	/// No further proposal, prevote, or precommit is allowed in this round.
+	LegacyYes(AuthorityId),
 }
 
 /// The votes cast by this voter already during a prior run of the program.
@@ -317,18 +426,67 @@ impl<Header: HeaderT> HasVoted<Header> {
 
 	/// Returns true if the voter can still propose, false otherwise.
 	pub fn can_propose(&self) -> bool {
-		self.propose().is_none()
+		matches!(self, HasVoted::No)
 	}
 
 	/// Returns true if the voter can still prevote, false otherwise.
 	pub fn can_prevote(&self) -> bool {
-		self.prevote().is_none()
+		self.prevote().is_none() && !matches!(self, HasVoted::LegacyYes(_))
 	}
 
 	/// Returns true if the voter can still precommit, false otherwise.
 	pub fn can_precommit(&self) -> bool {
-		self.precommit().is_none()
+		self.precommit().is_none() && !matches!(self, HasVoted::LegacyYes(_))
 	}
+}
+
+/// Consume a vote in the exact pre-501 representation and retain an opaque
+/// already-voted marker. Exact unsigned payloads are returned separately so the
+/// normal outgoing sink can sign and replay them without permitting a new vote.
+pub(crate) fn decode_legacy_vote<Header: HeaderT>(
+	input: &mut &[u8],
+	signed_votes: bool,
+) -> Result<(HasVoted<Header>, Option<Vote<Header>>), codec::Error> {
+	match u8::decode(input)? {
+		0 => return Ok((HasVoted::No, None)),
+		1 => {},
+		_ => return Err("invalid legacy HasVoted variant".into()),
+	}
+	let mut authority = [0; 32];
+	std::io::Read::read_exact(input, &mut authority)
+		.map_err(|_| codec::Error::from("not enough data for legacy authority id"))?;
+	let vote = match u8::decode(input)? {
+		0 => Vote::Propose(Decode::decode(input)?),
+		1 => {
+			let propose = Decode::decode(input)?;
+			let prevote = Decode::decode(input)?;
+			if signed_votes {
+				let mut signature = [0; 64];
+				std::io::Read::read_exact(input, &mut signature)
+					.map_err(|_| codec::Error::from("not enough data for legacy vote signature"))?;
+			}
+			Vote::Prevote(propose, prevote)
+		},
+		2 => {
+			let propose = Decode::decode(input)?;
+			let prevote = Decode::decode(input)?;
+			if signed_votes {
+				let mut signature = [0; 64];
+				std::io::Read::read_exact(input, &mut signature)
+					.map_err(|_| codec::Error::from("not enough data for legacy vote signature"))?;
+			}
+			let precommit = Decode::decode(input)?;
+			if signed_votes {
+				let mut signature = [0; 64];
+				std::io::Read::read_exact(input, &mut signature)
+					.map_err(|_| codec::Error::from("not enough data for legacy vote signature"))?;
+			}
+			Vote::Precommit(propose, prevote, precommit)
+		},
+		_ => return Err("invalid legacy vote variant".into()),
+	};
+	let replay = (!signed_votes).then_some(vote);
+	Ok((HasVoted::LegacyYes(AuthorityId::Legacy(authority)), replay))
 }
 
 /// A voter set state meant to be shared safely across multiple owners.
@@ -336,24 +494,38 @@ impl<Header: HeaderT> HasVoted<Header> {
 pub struct SharedVoterSetState<Block: BlockT> {
 	/// The inner shared `VoterSetState`.
 	inner: Arc<RwLock<VoterSetState<Block>>>,
+	/// Exact unsigned legacy payloads recovered from aux storage. These are used
+	/// only to replay an interrupted round, and never alter its persistent barrier.
+	legacy_votes: Arc<RwLock<BTreeMap<RoundNumber, Vote<Block::Header>>>>,
 	/// A tracker for the rounds that we are actively participating on (i.e. voting)
 	/// and the authority id under which we are doing it.
 	voting: Arc<RwLock<HashMap<RoundNumber, AuthorityId>>>,
 }
 
+impl<Block: BlockT> From<(VoterSetState<Block>, BTreeMap<RoundNumber, Vote<Block::Header>>)>
+	for SharedVoterSetState<Block>
+{
+	fn from(
+		(state, legacy_votes): (VoterSetState<Block>, BTreeMap<RoundNumber, Vote<Block::Header>>),
+	) -> Self {
+		SharedVoterSetState {
+			inner: Arc::new(RwLock::new(state)),
+			legacy_votes: Arc::new(RwLock::new(legacy_votes)),
+			voting: Arc::new(RwLock::new(HashMap::new())),
+		}
+	}
+}
+
 impl<Block: BlockT> From<VoterSetState<Block>> for SharedVoterSetState<Block> {
 	fn from(set_state: VoterSetState<Block>) -> Self {
-		SharedVoterSetState::new(set_state)
+		(set_state, BTreeMap::new()).into()
 	}
 }
 
 impl<Block: BlockT> SharedVoterSetState<Block> {
 	/// Create a new shared voter set tracker with the given state.
-	pub(crate) fn new(state: VoterSetState<Block>) -> Self {
-		SharedVoterSetState {
-			inner: Arc::new(RwLock::new(state)),
-			voting: Arc::new(RwLock::new(HashMap::new())),
-		}
+	pub(crate) fn new(state: impl Into<Self>) -> Self {
+		state.into()
 	}
 
 	/// Read the inner voter set state.
@@ -385,10 +557,36 @@ impl<Block: BlockT> SharedVoterSetState<Block> {
 				.get(&round)
 				.and_then(|has_voted| match has_voted {
 					HasVoted::Yes(id, vote) => Some(HasVoted::Yes(id.clone(), vote.clone())),
+					HasVoted::LegacyYes(id) => Some(HasVoted::LegacyYes(id.clone())),
 					_ => None,
 				})
 				.unwrap_or(HasVoted::No),
 			_ => HasVoted::No,
+		}
+	}
+
+	/// Resolve the vote data used by the outgoing sink when resuming a round.
+	pub(crate) fn vote_for_replay(
+		&self,
+		round: RoundNumber,
+		local_id: Option<&AuthorityId>,
+	) -> HasVoted<Block::Header> {
+		match self.has_voted(round) {
+			HasVoted::Yes(id, vote) =>
+				if local_id.map(|key| key == &id).unwrap_or(false) {
+					HasVoted::Yes(id, vote)
+				} else {
+					HasVoted::No
+				},
+			HasVoted::No => HasVoted::No,
+			// Live unsigned legacy records retain their exact payloads for replay.
+			// Signature-bearing records retain the opaque full-round barrier.
+			HasVoted::LegacyYes(id) => self
+				.legacy_votes
+				.read()
+				.get(&round)
+				.cloned()
+				.map_or(HasVoted::LegacyYes(id.clone()), |vote| HasVoted::Yes(id, vote)),
 		}
 	}
 
@@ -462,8 +660,38 @@ pub(crate) struct Environment<
 	pub(crate) _phantom: PhantomData<Backend>,
 }
 
-impl<BE, Block: BlockT, C, N: NetworkT<Block>, S: SyncingT<Block>, SC, VR>
-	Environment<BE, Block, C, N, S, SC, VR>
+impl<BE, Block, C, N, S, SC, VR> Environment<BE, Block, C, N, S, SC, VR>
+where
+	Block: BlockT,
+	BE: BackendT<Block>,
+	C: ClientForGrandpa<Block, BE>,
+	C::Api: ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
+	N: NetworkT<Block>,
+	S: SyncingT<Block>,
+{
+	/// Refresh activation from the state in which the current set is installed.
+	///
+	/// `canon_hash` is the set-change enactment block. Reading its parent would
+	/// miss the activation recorded before enactment and silently sign with legacy
+	/// keys even though the voter has switched to tagged PQ authority IDs.
+	pub(crate) fn refresh_pq_grandpa_activation(&self, canon_hash: Block::Hash) {
+		match crate::pq_grandpa_from_set_id::<Block, C>(&*self.client, canon_hash) {
+			Ok(activation) => self.authority_set.set_pq_grandpa_from_set_id(activation),
+			Err(error) => {
+				warn!(target: LOG_TARGET, "Unable to read GRANDPA PQ activation: {}", error);
+				self.authority_set.set_pq_grandpa_from_set_id(PqGrandpaActivation::Unavailable);
+			},
+		}
+	}
+}
+
+impl<BE, Block, C, N, S, SC, VR> Environment<BE, Block, C, N, S, SC, VR>
+where
+	Block: BlockT,
+	BE: BackendT<Block>,
+	C: ClientForGrandpa<Block, BE>,
+	N: NetworkT<Block>,
+	S: SyncingT<Block>,
 {
 	/// Updates the voter set state using the given closure. The write lock is
 	/// held during evaluation of the closure and the environment's voter set
@@ -517,7 +745,7 @@ where
 			if *equivocation.offender() == local_id {
 				return Err(Error::Safety(
 					"Refraining from sending equivocation report for our own equivocation.".into(),
-				))
+				));
 			}
 		}
 
@@ -540,8 +768,9 @@ where
 
 		// find the hash of the latest block in the current set
 		let current_set_latest_hash = match next_change {
-			Some((_, n)) if n.is_zero() =>
-				return Err(Error::Safety("Authority set change signalled at genesis.".to_string())),
+			Some((_, n)) if n.is_zero() => {
+				return Err(Error::Safety("Authority set change signalled at genesis.".to_string()));
+			},
 			// the next set starts at `n` so the current one lasts until `n - 1`. if
 			// `n` is later than the best block, then the current set is still live
 			// at best block.
@@ -578,7 +807,7 @@ where
 					target: LOG_TARGET,
 					"Equivocation offender is not part of the authority set."
 				);
-				return Ok(())
+				return Ok(());
 			},
 		};
 
@@ -633,7 +862,7 @@ where
 	Client: HeaderMetadata<Block, Error = sp_blockchain::Error>,
 {
 	if base == block {
-		return Err(GrandpaError::NotDescendent)
+		return Err(GrandpaError::NotDescendent);
 	}
 
 	let tree_route_res = sp_blockchain::tree_route(&**client, block, base);
@@ -649,12 +878,12 @@ where
 				e
 			);
 
-			return Err(GrandpaError::NotDescendent)
+			return Err(GrandpaError::NotDescendent);
 		},
 	};
 
 	if tree_route.common_block().hash != base {
-		return Err(GrandpaError::NotDescendent)
+		return Err(GrandpaError::NotDescendent);
 	}
 
 	// skip one because our ancestry is meant to start from the parent of `block`,
@@ -726,7 +955,7 @@ where
 			//       before activating the new set. the `authority_set` is updated immediately thus
 			//       we restrict the voter based on that.
 			if set_id != authority_set.set_id() {
-				return Ok(None)
+				return Ok(None);
 			}
 
 			best_chain_containing(block, client, authority_set, select_chain, voting_rule)
@@ -743,16 +972,15 @@ where
 		let precommit_timer = Delay::new(self.config.gossip_duration * 4);
 
 		let local_id = local_authority_id(&self.voters, self.config.keystore.as_ref());
+		debug!(
+			target: LOG_TARGET,
+			"GRANDPA round {} local voter available {}, activation {:?}",
+			round,
+			local_id.is_some(),
+			self.authority_set.pq_grandpa_from_set_id(),
+		);
 
-		let has_voted = match self.voter_set_state.has_voted(round) {
-			HasVoted::Yes(id, vote) =>
-				if local_id.as_ref().map(|k| k == &id).unwrap_or(false) {
-					HasVoted::Yes(id, vote)
-				} else {
-					HasVoted::No
-				},
-			HasVoted::No => HasVoted::No,
-		};
+		let has_voted = self.voter_set_state.vote_for_replay(round, local_id.as_ref());
 
 		// NOTE: we cache the local authority id that we'll be using to vote on the
 		// given round. this is done to make sure we only check for available keys
@@ -778,6 +1006,7 @@ where
 			crate::communication::SetId(self.set_id),
 			self.voters.clone(),
 			has_voted,
+			self.authority_set.pq_grandpa_from_set_id(),
 		);
 
 		// schedule incoming messages from the network to be held until
@@ -826,7 +1055,7 @@ where
 				// we've already proposed in this round (in a previous run),
 				// ignore the given vote and don't update the voter set
 				// state
-				return Ok(None)
+				return Ok(None);
 			}
 
 			let mut current_rounds = current_rounds.clone();
@@ -884,7 +1113,7 @@ where
 				// we've already prevoted in this round (in a previous run),
 				// ignore the given vote and don't update the voter set
 				// state
-				return Ok(None)
+				return Ok(None);
 			}
 
 			// report to telemetry and prometheus
@@ -947,7 +1176,7 @@ where
 				// we've already precommitted in this round (in a previous run),
 				// ignore the given vote and don't update the voter set
 				// state
-				return Ok(None)
+				return Ok(None);
 			}
 
 			// report to telemetry and prometheus
@@ -958,7 +1187,7 @@ where
 				HasVoted::Yes(_, Vote::Prevote(_, prevote)) => prevote,
 				_ => {
 					let msg = "Voter precommitting before prevoting.";
-					return Err(Error::Safety(msg.to_string()))
+					return Err(Error::Safety(msg.to_string()));
 				},
 			};
 
@@ -1011,7 +1240,7 @@ where
 					(completed_rounds, current_rounds)
 				} else {
 					let msg = "Voter acting while in paused state.";
-					return Err(Error::Safety(msg.to_string()))
+					return Err(Error::Safety(msg.to_string()));
 				};
 
 			let mut completed_rounds = completed_rounds.clone();
@@ -1072,7 +1301,7 @@ where
 					(completed_rounds, current_rounds)
 				} else {
 					let msg = "Voter acting while in paused state.";
-					return Err(Error::Safety(msg.to_string()))
+					return Err(Error::Safety(msg.to_string()));
 				};
 
 			let mut completed_rounds = completed_rounds.clone();
@@ -1226,7 +1455,7 @@ where
 				block,
 			);
 
-			return Ok(None)
+			return Ok(None);
 		},
 	};
 
@@ -1275,7 +1504,7 @@ where
 				err,
 			);
 
-			return Ok(None)
+			return Ok(None);
 		},
 	};
 
@@ -1317,7 +1546,7 @@ where
 			}
 
 			if *target_header.number() == target_number {
-				break
+				break;
 			}
 
 			target_header = client
@@ -1368,14 +1597,14 @@ where
 	Client: ClientForGrandpa<Block, BE>,
 {
 	if enacts_change {
-		return true
+		return true;
 	}
 
 	let last_finalized_number = client.info().finalized_number;
 
 	// keep the first justification before reaching the justification period
 	if last_finalized_number.is_zero() {
-		return true
+		return true;
 	}
 
 	last_finalized_number / justification_period.into() != number / justification_period.into()
@@ -1418,7 +1647,7 @@ where
 				status.finalized_number,
 		);
 
-		return Ok(())
+		return Ok(());
 	}
 
 	// FIXME #1483: clone only when changed
@@ -1559,7 +1788,7 @@ where
 				);
 				warn!(target: LOG_TARGET, "Node is in a potentially inconsistent state.");
 
-				return Err(e.into())
+				return Err(e.into());
 			}
 		}
 

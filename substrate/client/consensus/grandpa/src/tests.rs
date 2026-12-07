@@ -125,7 +125,8 @@ impl TestNetFactory for GrandpaTestNet {
 	fn make_block_import(
 		&self,
 		client: PeersClient,
-	) -> (BlockImportAdapter<Self::BlockImport>, Option<BoxJustificationImport<Block>>, PeerData) {
+	) -> (BlockImportAdapter<Self::BlockImport>, Option<BoxJustificationImport<Block>>, PeerData)
+	{
 		let (client, backend) = (client.as_client(), client.as_backend());
 		let (import, link) = block_import(
 			client.clone(),
@@ -201,6 +202,16 @@ sp_api::mock_impl_runtime_apis! {
 			_set_id: SetId,
 			_authority_id: AuthorityId,
 		) -> Option<OpaqueKeyOwnershipProof> {
+			None
+		}
+	}
+
+	impl sp_consensus_grandpa::PqGrandpaConsensusApi<Block> for RuntimeApi {
+		fn pq_aura_from_slot() -> Option<u64> {
+			None
+		}
+
+		fn pq_grandpa_from_set_id() -> Option<SetId> {
 			None
 		}
 	}
@@ -1221,6 +1232,7 @@ async fn voter_persists_its_votes() {
 			communication::SetId(0),
 			Arc::new(VoterSet::new(voters).unwrap()),
 			HasVoted::No,
+			crate::authorities::PqGrandpaActivation::Legacy(None),
 		);
 
 		tokio::spawn(bob_network);
@@ -2134,7 +2146,11 @@ async fn justification_with_equivocation() {
 
 	// we have 100 authorities
 	let pairs = (0..100).map(|n| AuthorityPair::from_seed(&[n; 32])).collect::<Vec<_>>();
-	let voters = pairs.iter().map(AuthorityPair::public).map(|id| (id, 1)).collect::<Vec<_>>();
+	let voters = pairs
+		.iter()
+		.map(AuthorityPair::public)
+		.map(|id| (id.into(), 1))
+		.collect::<Vec<_>>();
 	let api = TestApi::new(voters.clone());
 	let mut net = GrandpaTestNet::new(api.clone(), 1, 0);
 
@@ -2161,8 +2177,8 @@ async fn justification_with_equivocation() {
 
 			let precommit = finality_grandpa::SignedPrecommit {
 				precommit: precommit.clone(),
-				signature: pair.sign(&encoded[..]),
-				id: pair.public(),
+				signature: pair.sign(&encoded[..]).into(),
+				id: pair.public().into(),
 			};
 
 			precommit

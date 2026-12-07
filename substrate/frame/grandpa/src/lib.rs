@@ -32,15 +32,18 @@ extern crate alloc;
 
 // Re-export since this is necessary for `impl_apis` in runtime.
 pub use sp_consensus_grandpa::{
-	self as fg_primitives, AuthorityId, AuthorityList, AuthorityWeight,
+	self as fg_primitives, AuthorityId, AuthorityList, AuthorityWeight, SessionAuthorityId,
 };
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+#[cfg(feature = "session-keys")]
+use alloc::vec::Vec;
 use codec::{Decode, Encode, MaxEncodedLen};
+#[cfg(feature = "session-keys")]
+use frame_support::traits::OneSessionHandler;
 use frame_support::{
 	dispatch::{DispatchResultWithPostInfo, Pays},
 	pallet_prelude::Get,
-	traits::OneSessionHandler,
 	weights::Weight,
 	WeakBoundedVec,
 };
@@ -50,7 +53,9 @@ use sp_consensus_grandpa::{
 	ConsensusLog, EquivocationProof, ScheduledChange, SetId, GRANDPA_ENGINE_ID,
 	RUNTIME_LOG_TARGET as LOG_TARGET,
 };
-use sp_runtime::{generic::DigestItem, traits::Zero, DispatchResult};
+#[cfg(feature = "session-keys")]
+use sp_runtime::traits::Zero;
+use sp_runtime::{generic::DigestItem, DispatchResult};
 use sp_session::{GetSessionNumber, GetValidatorCount};
 use sp_staking::{offence::OffenceReportSystem, SessionIndex};
 
@@ -519,7 +524,7 @@ impl<T: Config> Pallet<T> {
 
 			if forced.is_some() {
 				if NextForced::<T>::get().map_or(false, |next| next > scheduled_at) {
-					return Err(Error::<T>::TooSoon.into())
+					return Err(Error::<T>::TooSoon.into());
 				}
 
 				// only allow the next forced change when twice the window has passed since
@@ -591,33 +596,40 @@ impl<T: Config> Pallet<T> {
 	}
 }
 
+// This runtime does not use pallet-session. PQ authority keys are variable-size
+// and therefore cannot implement the fixed-size application-crypto pair traits.
+// Ordinary session-based runtimes retain the stock session integration; the
+// Subtensor runtime updates authority sets through its explicit GrandpaInterface.
+#[cfg(feature = "session-keys")]
 impl<T: Config> sp_runtime::BoundToRuntimeAppPublic for Pallet<T> {
-	type Public = AuthorityId;
+	type Public = SessionAuthorityId;
 }
 
+#[cfg(feature = "session-keys")]
 impl<T: Config> OneSessionHandler<T::AccountId> for Pallet<T>
 where
 	T: pallet_session::Config,
 {
-	type Key = AuthorityId;
+	type Key = SessionAuthorityId;
 
 	fn on_genesis_session<'a, I: 'a>(validators: I)
 	where
-		I: Iterator<Item = (&'a T::AccountId, AuthorityId)>,
+		I: Iterator<Item = (&'a T::AccountId, SessionAuthorityId)>,
 	{
-		let authorities = validators.map(|(_, k)| (k, 1)).collect::<Vec<_>>();
+		let authorities = validators.map(|(_, k)| (AuthorityId::from(k), 1)).collect::<Vec<_>>();
 		Self::initialize(authorities);
 	}
 
 	fn on_new_session<'a, I: 'a>(changed: bool, validators: I, _queued_validators: I)
 	where
-		I: Iterator<Item = (&'a T::AccountId, AuthorityId)>,
+		I: Iterator<Item = (&'a T::AccountId, SessionAuthorityId)>,
 	{
 		// Always issue a change if `session` says that the validators have changed.
 		// Even if their session keys are the same as before, the underlying economic
 		// identities have changed.
 		let current_set_id = if changed || Stalled::<T>::exists() {
-			let next_authorities = validators.map(|(_, k)| (k, 1)).collect::<Vec<_>>();
+			let next_authorities =
+				validators.map(|(_, k)| (AuthorityId::from(k), 1)).collect::<Vec<_>>();
 
 			let res = if let Some((further_wait, median)) = Stalled::<T>::take() {
 				Self::schedule_change(next_authorities, further_wait, Some(median))

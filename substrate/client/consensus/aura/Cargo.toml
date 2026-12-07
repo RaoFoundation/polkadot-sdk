@@ -54,9 +54,13 @@ sp-keystore.default-features = true
 sp-keystore.workspace = true
 sp-runtime.default-features = true
 sp-runtime.workspace = true
+subtensor-pq-consensus.default-features = true
+subtensor-pq-consensus.workspace = true
 thiserror = { workspace = true }
+tokio = { features = ["rt"], workspace = true }
 
 [dev-dependencies]
+hex = { default-features = true, workspace = true }
 parking_lot = { workspace = true, default-features = true }
 sc-keystore = { default-features = true, workspace = true }
 sc-network = { default-features = true, workspace = true }
@@ -66,4 +70,9 @@ sp-timestamp = { default-features = true, workspace = true }
 sp-tracing = { default-features = true, workspace = true }
 substrate-test-runtime-client = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, default-features = true }
+tokio = { features = ["macros", "rt-multi-thread", "time"], workspace = true, default-features = true }
+
+[features]
+default = ["full_crypto", "std"]
+std = []
+full_crypto = ["sp-core/full_crypto"]

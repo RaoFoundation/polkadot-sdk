@@ -42,16 +42,19 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use codec::{Decode, Encode, MaxEncodedLen};
+#[cfg(feature = "session-keys")]
+use frame_support::traits::OneSessionHandler;
 use frame_support::{
-	traits::{DisabledValidators, FindAuthor, Get, OnTimestampSet, OneSessionHandler},
+	traits::{DisabledValidators, FindAuthor, Get, OnTimestampSet},
 	BoundedSlice, BoundedVec, ConsensusEngineId, Parameter,
 };
 use log;
-use sp_consensus_aura::{AuthorityIndex, ConsensusLog, Slot, AURA_ENGINE_ID};
+#[cfg(feature = "session-keys")]
+use sp_consensus_aura::AuthorityIndex;
+use sp_consensus_aura::{ConsensusLog, Slot, AURA_ENGINE_ID};
 use sp_runtime::{
 	generic::DigestItem,
 	traits::{IsMember, Member, SaturatedConversion, Saturating, Zero},
-	RuntimeAppPublic,
 };
 
 pub mod migrations;
@@ -61,6 +64,14 @@ mod tests;
 pub use pallet::*;
 
 const LOG_TARGET: &str = "runtime::aura";
+
+#[cfg(feature = "session-keys")]
+pub use sp_runtime::RuntimeAppPublic as MaybeRuntimeAppPublic;
+#[cfg(not(feature = "session-keys"))]
+#[doc(hidden)]
+pub trait MaybeRuntimeAppPublic {}
+#[cfg(not(feature = "session-keys"))]
+impl<T> MaybeRuntimeAppPublic for T {}
 
 /// A slot duration provider which infers the slot duration from the
 /// [`pallet_timestamp::Config::MinimumPeriod`] by multiplying it by two, to ensure
@@ -87,9 +98,9 @@ pub mod pallet {
 		/// The identifier type for an authority.
 		type AuthorityId: Member
 			+ Parameter
-			+ RuntimeAppPublic
 			+ MaybeSerializeDeserialize
-			+ MaxEncodedLen;
+			+ MaxEncodedLen
+			+ pallet::MaybeRuntimeAppPublic;
 		/// The maximum number of authorities that the pallet can hold.
 		type MaxAuthorities: Get<u32>;
 
@@ -141,9 +152,9 @@ pub mod pallet {
 					let authority_index = *new_slot % n_authorities as u64;
 					if T::DisabledValidators::is_disabled(authority_index as u32) {
 						panic!(
-							"Validator with index {:?} is disabled and should not be attempting to author blocks.",
-							authority_index,
-						);
+                            "Validator with index {:?} is disabled and should not be attempting to author blocks.",
+                            authority_index,
+                        );
 					}
 				}
 
@@ -198,7 +209,7 @@ impl<T: Config> Pallet<T> {
 		if new.is_empty() {
 			log::warn!(target: LOG_TARGET, "Ignoring empty authority change.");
 
-			return
+			return;
 		}
 
 		<Authorities<T>>::put(&new);
@@ -235,7 +246,7 @@ impl<T: Config> Pallet<T> {
 		let pre_runtime_digests = digest.logs.iter().filter_map(|d| d.as_pre_runtime());
 		for (id, mut data) in pre_runtime_digests {
 			if id == AURA_ENGINE_ID {
-				return Slot::decode(&mut data).ok()
+				return Slot::decode(&mut data).ok();
 			}
 		}
 
@@ -284,10 +295,13 @@ impl<T: Config> Pallet<T> {
 	}
 }
 
+// Variable-size PQ authorities cannot implement stock RuntimeAppPublic.
+#[cfg(feature = "session-keys")]
 impl<T: Config> sp_runtime::BoundToRuntimeAppPublic for Pallet<T> {
 	type Public = T::AuthorityId;
 }
 
+#[cfg(feature = "session-keys")]
 impl<T: Config> OneSessionHandler<T::AccountId> for Pallet<T> {
 	type Key = T::AuthorityId;
 
@@ -340,7 +354,7 @@ impl<T: Config> FindAuthor<u32> for Pallet<T> {
 			if id == AURA_ENGINE_ID {
 				let slot = Slot::decode(&mut data).ok()?;
 				let author_index = *slot % Self::authorities_len() as u64;
-				return Some(author_index as u32)
+				return Some(author_index as u32);
 			}
 		}
 
