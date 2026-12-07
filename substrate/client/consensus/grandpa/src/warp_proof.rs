@@ -526,6 +526,11 @@ where
 		set_id: SetId,
 		authorities: AuthorityList,
 	) -> Result<VerificationResult<Block>, Box<dyn std::error::Error + Send + Sync>> {
+		if authorities.is_empty() {
+			return Err(
+				"Authority set is empty or contains non-Ed25519 keys; use verify_encoded".into(),
+			)
+		}
 		let authorities = authorities
 			.into_iter()
 			.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
@@ -567,12 +572,16 @@ where
 	}
 
 	fn current_authorities(&self) -> AuthorityList {
+		// Reject a mixed/non-Ed25519 authority set as a whole instead of dropping non-Ed25519
+		// authorities and returning a reduced quorum subset. Callers passing the resulting empty
+		// list to `verify` fail closed and must use `current_authorities_encoded` / `verify_encoded`.
 		self.authority_set
 			.inner()
 			.current_authorities
 			.iter()
-			.filter_map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
-			.collect()
+			.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
+			.collect::<Option<AuthorityList>>()
+			.unwrap_or_default()
 	}
 
 	fn verify_encoded(

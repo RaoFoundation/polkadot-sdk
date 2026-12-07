@@ -1221,6 +1221,7 @@ async fn voter_persists_its_votes() {
 			communication::SetId(0),
 			Arc::new(VoterSet::new(voters).unwrap()),
 			HasVoted::No,
+			None,
 		);
 
 		tokio::spawn(bob_network);
@@ -2865,8 +2866,13 @@ mod generic_authority_id_tests {
 			migrated.authority_set.clone(),
 			HardForks::new_hard_forked_authorities(vec![]),
 		);
+		// Legacy `current_authorities()` must fail closed (empty) for non-Ed25519 sets rather than
+		// dropping non-Ed25519 authorities and returning a reduced quorum subset.
+		assert!(provider.current_authorities().is_empty());
 		let encoded_proof = provider.generate(genesis_hash).unwrap();
-		let genesis_auths_encoded = vec![(alice_hybrid, 1u64)].encode();
+		assert!(provider.verify(&encoded_proof, 0, vec![]).is_err());
+
+		let genesis_auths_encoded = vec![(alice_hybrid.clone(), 1u64)].encode();
 		let res = provider.verify_encoded(&encoded_proof, 0, genesis_auths_encoded).unwrap();
 		match res {
 			EncodedVerificationResult::Complete(next_set_id, next_auths_bytes, target_header) => {
@@ -2874,9 +2880,24 @@ mod generic_authority_id_tests {
 				assert_eq!(target_header.hash(), hash2);
 				let next_auths: AuthorityList<TestHybridId> =
 					Decode::decode(&mut &next_auths_bytes[..]).unwrap();
-				assert_eq!(next_auths, vec![(pq_id, 1)]);
+				assert_eq!(next_auths, vec![(pq_id.clone(), 1)]);
 			},
 			EncodedVerificationResult::Partial(..) => panic!("expected Complete warp proof"),
 		}
+
+		// 7. Strict `DecodeAll` rejects trailing bytes for both legacy and custom authority lists.
+		let mut tagged_with_trailing = vec![(alice_hybrid, 1u64)].encode();
+		tagged_with_trailing.push(0xAA);
+		assert!(crate::decode_grandpa_authorities::<TestHybridId>(&tagged_with_trailing).is_err());
+		assert!(crate::decode_grandpa_authorities::<AuthorityId>(&tagged_with_trailing).is_err());
+
+		let mut legacy_with_trailing = vec![(alice_legacy, 1u64)].encode();
+		legacy_with_trailing.push(0xBB);
+		assert!(crate::decode_grandpa_authorities::<TestHybridId>(&legacy_with_trailing).is_err());
+		assert!(crate::decode_grandpa_authorities::<AuthorityId>(&legacy_with_trailing).is_err());
+
+		// 8. Verify custom Id notification size limit accommodates large PQ catch-up messages (> 1 MiB).
+		assert!(TestHybridId::MAX_NOTIFICATION_SIZE >= 4 * 1024 * 1024);
+		assert_eq!(AuthorityId::MAX_NOTIFICATION_SIZE, 1024 * 1024);
 	}
 }

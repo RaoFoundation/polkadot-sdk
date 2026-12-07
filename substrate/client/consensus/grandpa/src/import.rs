@@ -598,31 +598,18 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
-						let authorities = match self.inner.runtime_api().grandpa_authorities(hash) {
-							Ok(authorities) => authorities,
-							Err(err) if !Id::IS_LEGACY_ED25519 => {
-								let raw = self
-									.inner
-									.executor()
-									.call(
-										hash,
-										"GrandpaApi_grandpa_authorities",
-										&[],
-										CallContext::Offchain,
-									)
-									.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-								let legacy = AuthorityList::<AuthorityId>::decode_all(
-									&mut &raw[..],
-								)
-								.map_err(|_| ConsensusError::ClientImport(err.to_string()))?;
-								legacy
-									.into_iter()
-									.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
-									.collect::<Option<AuthorityList<Id>>>()
-									.ok_or_else(|| ConsensusError::ClientImport(err.to_string()))?
-							},
-							Err(err) => return Err(ConsensusError::ClientImport(err.to_string())),
-						};
+						let raw = self
+							.inner
+							.executor()
+							.call(
+								hash,
+								"GrandpaApi_grandpa_authorities",
+								&[],
+								CallContext::Offchain,
+							)
+							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+						let authorities = crate::decode_grandpa_authorities::<Id>(&raw)
+							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
 						let set_id = self.current_set_id(hash)?;
 						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
 						crate::aux_schema::update_authority_set::<Block, _, _, Id>(

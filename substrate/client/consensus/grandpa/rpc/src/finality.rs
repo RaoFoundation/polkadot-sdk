@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use sc_consensus_grandpa::FinalityProofProvider;
+use sc_consensus_grandpa::{FinalityProofProvider, GrandpaAuthorityId};
 use sp_runtime::traits::{Block as BlockT, NumberFor};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,11 +34,12 @@ pub trait RpcFinalityProofProvider<Block: BlockT> {
 	) -> Result<Option<EncodedFinalityProof>, sc_consensus_grandpa::FinalityProofError>;
 }
 
-impl<B, Block> RpcFinalityProofProvider<Block> for FinalityProofProvider<B, Block>
+impl<B, Block, Id> RpcFinalityProofProvider<Block> for FinalityProofProvider<B, Block, Id>
 where
 	Block: BlockT,
 	NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	B: sc_client_api::backend::Backend<Block> + Send + Sync + 'static,
+	Id: GrandpaAuthorityId,
 {
 	fn rpc_prove_finality(
 		&self,

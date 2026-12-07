@@ -37,7 +37,7 @@ use error::Error;
 use finality::{EncodedFinalityProof, RpcFinalityProofProvider};
 use notification::JustificationNotification;
 use report::{ReportAuthoritySet, ReportVoterState, ReportedRoundStates};
-use sc_consensus_grandpa::GrandpaJustificationStream;
+use sc_consensus_grandpa::{AuthorityId, GrandpaAuthorityId, GrandpaJustificationStream};
 use sc_rpc::{
 	utils::{BoundedVecDeque, PendingSubscription},
 	SubscriptionTaskExecutor,
@@ -68,22 +68,28 @@ pub trait GrandpaApi<Notification, Hash, Number> {
 }
 
 /// Provides RPC methods for interacting with GRANDPA.
-pub struct Grandpa<AuthoritySet, VoterState, Block: BlockT, ProofProvider> {
+pub struct Grandpa<
+	AuthoritySet,
+	VoterState,
+	Block: BlockT,
+	ProofProvider,
+	Id: GrandpaAuthorityId = AuthorityId,
+> {
 	executor: SubscriptionTaskExecutor,
 	authority_set: AuthoritySet,
 	voter_state: VoterState,
-	justification_stream: GrandpaJustificationStream<Block>,
+	justification_stream: GrandpaJustificationStream<Block, Id>,
 	finality_proof_provider: Arc<ProofProvider>,
 }
-impl<AuthoritySet, VoterState, Block: BlockT, ProofProvider>
-	Grandpa<AuthoritySet, VoterState, Block, ProofProvider>
+impl<AuthoritySet, VoterState, Block: BlockT, ProofProvider, Id: GrandpaAuthorityId>
+	Grandpa<AuthoritySet, VoterState, Block, ProofProvider, Id>
 {
 	/// Prepare a new [`Grandpa`] Rpc handler.
 	pub fn new(
 		executor: SubscriptionTaskExecutor,
 		authority_set: AuthoritySet,
 		voter_state: VoterState,
-		justification_stream: GrandpaJustificationStream<Block>,
+		justification_stream: GrandpaJustificationStream<Block, Id>,
 		finality_proof_provider: Arc<ProofProvider>,
 	) -> Self {
 		Self { executor, authority_set, voter_state, justification_stream, finality_proof_provider }
@@ -91,12 +97,13 @@ impl<AuthoritySet, VoterState, Block: BlockT, ProofProvider>
 }
 
 #[async_trait]
-impl<AuthoritySet, VoterState, Block, ProofProvider>
+impl<AuthoritySet, VoterState, Block, ProofProvider, Id>
 	GrandpaApiServer<JustificationNotification, Block::Hash, NumberFor<Block>>
-	for Grandpa<AuthoritySet, VoterState, Block, ProofProvider>
+	for Grandpa<AuthoritySet, VoterState, Block, ProofProvider, Id>
 where
-	VoterState: ReportVoterState + Send + Sync + 'static,
-	AuthoritySet: ReportAuthoritySet + Send + Sync + 'static,
+	Id: GrandpaAuthorityId,
+	VoterState: ReportVoterState<Id> + Send + Sync + 'static,
+	AuthoritySet: ReportAuthoritySet<Id> + Send + Sync + 'static,
 	Block: BlockT,
 	ProofProvider: RpcFinalityProofProvider<Block> + Send + Sync + 'static,
 {
@@ -106,7 +113,7 @@ where
 
 	fn subscribe_justifications(&self, pending: PendingSubscriptionSink) {
 		let stream = self.justification_stream.subscribe(100_000).map(
-			|x: sc_consensus_grandpa::GrandpaJustification<Block>| {
+			|x: sc_consensus_grandpa::GrandpaJustification<Block, Id>| {
 				JustificationNotification::from(x)
 			},
 		);

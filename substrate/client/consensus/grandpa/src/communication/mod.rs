@@ -40,7 +40,7 @@ use std::{
 	time::Duration,
 };
 
-use codec::{Decode, Encode};
+use codec::{Decode, DecodeAll, Encode};
 use finality_grandpa::{
 	voter,
 	voter_set::VoterSet,
@@ -346,6 +346,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> NetworkBri
 		set_id: SetId,
 		voters: Arc<VoterSet<Id>>,
 		has_voted: HasVoted<B::Header, Id>,
+		signed_vote_store: Option<Arc<dyn SignedVotePersistence>>,
 	) -> (
 		impl Stream<Item = SignedMessage<B::Header, Id::GrandpaSignature, Id>> + Unpin,
 		OutgoingMessages<B, Id>,
@@ -438,6 +439,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> NetworkBri
 			network: self.gossip_engine.clone(),
 			sender: tx,
 			has_voted,
+			signed_vote_store,
 			telemetry: self.telemetry.clone(),
 		};
 
@@ -718,13 +720,43 @@ pub struct Round(pub RoundNumber);
 #[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Encode, Decode)]
 pub struct SetId(pub SetIdNumber);
 
+/// Persistent aux-DB backing for exact signed GRANDPA votes so restarting a voter with a
+/// randomized signature scheme (such as `sr25519`) replays the original signature instead of
+/// producing a distinct valid signature for the same vote (which peers treat as a round
+/// equivocation).
+pub(crate) trait SignedVotePersistence: Send + Sync {
+	fn get_signed_vote(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>>;
+	fn put_signed_vote(&self, key: &[u8], value: &[u8]) -> sp_blockchain::Result<()>;
+	fn delete_signed_vote(&self, key: &[u8]) -> sp_blockchain::Result<()>;
+}
+
+impl<T: sc_client_api::AuxStore + Send + Sync> SignedVotePersistence for T {
+	fn get_signed_vote(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+		self.get_aux(key)
+	}
+
+	fn put_signed_vote(&self, key: &[u8], value: &[u8]) -> sp_blockchain::Result<()> {
+		self.insert_aux(&[(key, value)], &[])
+	}
+
+	fn delete_signed_vote(&self, key: &[u8]) -> sp_blockchain::Result<()> {
+		self.insert_aux(&[], &[key])
+	}
+}
+
+pub(crate) fn signed_vote_aux_key<Id: GrandpaAuthorityId>(
+	set_id: SetIdNumber,
+	round: RoundNumber,
+	vote_kind: u8,
+	id: &Id,
+) -> Vec<u8> {
+	(b"grandpa_signed_vote_v1", set_id, round, vote_kind, id).encode()
+}
+
 /// A sink for outgoing messages to the network. Any messages that are sent will
 /// be replaced, as appropriate, according to the given `HasVoted`.
-/// NOTE: The votes are stored unsigned, which means that the signatures need to
-/// be "stable", i.e. we should end up with the exact same signed message if we
-/// use the same raw message and key to sign. This is currently true for
-/// `ed25519` and `BLS` signatures (which we might use in the future), care must
-/// be taken when switching to different key types.
+/// Original signed votes are persisted in aux storage before gossiping so restarts
+/// replay bit-for-bit identical signatures even for randomized schemes (e.g. `sr25519`).
 pub(crate) struct OutgoingMessages<Block: BlockT, Id: GrandpaAuthorityId = AuthorityId> {
 	round: RoundNumber,
 	set_id: SetIdNumber,
@@ -732,6 +764,7 @@ pub(crate) struct OutgoingMessages<Block: BlockT, Id: GrandpaAuthorityId = Autho
 	sender: mpsc::Sender<SignedMessage<Block::Header, Id::GrandpaSignature, Id>>,
 	network: Arc<Mutex<GossipEngine<Block>>>,
 	has_voted: HasVoted<Block::Header, Id>,
+	signed_vote_store: Option<Arc<dyn SignedVotePersistence>>,
 	telemetry: Option<TelemetryHandle>,
 }
 
@@ -755,40 +788,89 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
 		mut msg: Message<Block::Header>,
 	) -> Result<(), Self::Error> {
 		// if we've voted on this round previously under the same key, send that vote instead
-		match &mut msg {
+		let vote_kind: u8 = match &mut msg {
 			finality_grandpa::Message::PrimaryPropose(ref mut vote) => {
 				if let Some(propose) = self.has_voted.propose() {
 					*vote = propose.clone();
 				}
+				0
 			},
 			finality_grandpa::Message::Prevote(ref mut vote) => {
 				if let Some(prevote) = self.has_voted.prevote() {
 					*vote = prevote.clone();
 				}
+				1
 			},
 			finality_grandpa::Message::Precommit(ref mut vote) => {
 				if let Some(precommit) = self.has_voted.precommit() {
 					*vote = precommit.clone();
 				}
+				2
 			},
-		}
+		};
 
-		// when locals exist, sign messages on import
+		// when locals exist, sign messages on import (or replay the original persisted signature)
 		if let Some(ref keystore) = self.keystore {
 			let target_hash = *(msg.target().0);
-			let signed = sp_consensus_grandpa::sign_message_generic(
-				keystore.keystore(),
-				msg,
-				keystore.local_id().clone(),
-				self.round,
-				self.set_id,
-			)
-			.ok_or_else(|| {
-				Error::Signing(format!(
-					"Failed to sign GRANDPA vote for round {} targeting {:?}",
-					self.round, target_hash
-				))
-			})?;
+			let aux_key =
+				signed_vote_aux_key(self.set_id, self.round, vote_kind, keystore.local_id());
+			let cached_signed = if let Some(ref store) = self.signed_vote_store {
+				match store.get_signed_vote(&aux_key) {
+					Ok(Some(raw)) => {
+						SignedMessage::<Block::Header, Id::GrandpaSignature, Id>::decode_all(
+							&mut &raw[..],
+						)
+						.ok()
+						.filter(|cached| {
+							cached.id == *keystore.local_id() && cached.message == msg && {
+								let payload = sp_consensus_grandpa::localized_payload(
+									self.round,
+									self.set_id,
+									&cached.message,
+								);
+								keystore.local_id().verify_signature(&payload, &cached.signature)
+							}
+						})
+					},
+					Ok(None) => None,
+					Err(e) => {
+						return Err(Error::Safety(format!(
+							"Failed reading persisted GRANDPA signed vote for round {}: {:?}",
+							self.round, e
+						)));
+					},
+				}
+			} else {
+				None
+			};
+
+			let signed = match cached_signed {
+				Some(existing) => existing,
+				None => {
+					let newly_signed = sp_consensus_grandpa::sign_message_generic(
+						keystore.keystore(),
+						msg,
+						keystore.local_id().clone(),
+						self.round,
+						self.set_id,
+					)
+					.ok_or_else(|| {
+						Error::Signing(format!(
+							"Failed to sign GRANDPA vote for round {} targeting {:?}",
+							self.round, target_hash
+						))
+					})?;
+					if let Some(ref store) = self.signed_vote_store {
+						store.put_signed_vote(&aux_key, &newly_signed.encode()).map_err(|e| {
+							Error::Safety(format!(
+								"Failed persisting GRANDPA signed vote for round {}: {:?}",
+								self.round, e
+							))
+						})?;
+					}
+					newly_signed
+				},
+			};
 
 			let message = GossipMessage::Vote(VoteMessage::<Block, Id> {
 				message: signed.clone(),

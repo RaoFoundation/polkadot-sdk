@@ -30,7 +30,7 @@ use crate::{
 	types::{BadPeer, SyncState, SyncStatus},
 	LOG_TARGET,
 };
-use codec::{Decode, Encode};
+use codec::{Decode, DecodeAll, Encode};
 use futures::{channel::oneshot, FutureExt};
 use log::{debug, error, trace, warn};
 use sc_network::{IfDisconnected, ProtocolName};
@@ -101,7 +101,7 @@ pub trait WarpSyncProvider<Block: BlockT>: Send + Sync {
 		set_id: SetId,
 		authorities: Vec<u8>,
 	) -> Result<EncodedVerificationResult<Block>, Box<dyn std::error::Error + Send + Sync>> {
-		let authorities = AuthorityList::decode(&mut &authorities[..])
+		let authorities = AuthorityList::decode_all(&mut &authorities[..])
 			.map_err(|e| format!("Authority list decoding error: {:?}", e))?;
 		match self.verify(proof, set_id, authorities)? {
 			VerificationResult::Partial(set_id, authorities, hash) =>

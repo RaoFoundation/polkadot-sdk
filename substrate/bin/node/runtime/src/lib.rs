@@ -1642,6 +1642,7 @@ parameter_types! {
 
 impl pallet_grandpa::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
+	type AuthorityId = sp_consensus_grandpa::AuthorityId;
 	type WeightInfo = ();
 	type MaxAuthorities = MaxAuthorities;
 	type MaxNominators = MaxNominators;
@@ -3135,7 +3136,7 @@ pallet_revive::impl_runtime_apis_plus_revive!(
 		}
 	}
 
-	impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
+	impl sp_consensus_grandpa::GrandpaApi<Block, sp_consensus_grandpa::AuthorityId> for Runtime {
 		fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
 			Grandpa::grandpa_authorities()
 		}

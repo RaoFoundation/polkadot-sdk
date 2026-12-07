@@ -107,6 +107,7 @@ impl pallet_aura::Config for Runtime {
 
 impl pallet_grandpa::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
+	type AuthorityId = sp_consensus_grandpa::AuthorityId;
 
 	type WeightInfo = ();
 	type MaxAuthorities = ConstU32<32>;

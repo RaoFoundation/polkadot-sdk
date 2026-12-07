@@ -975,6 +975,7 @@ parameter_types! {
 
 impl pallet_grandpa::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
+	type AuthorityId = fg_primitives::AuthorityId;
 
 	type WeightInfo = ();
 	type MaxAuthorities = MaxAuthorities;
@@ -2533,7 +2534,7 @@ sp_api::impl_runtime_apis! {
 		}
 	}
 
-	impl fg_primitives::GrandpaApi<Block> for Runtime {
+	impl fg_primitives::GrandpaApi<Block, fg_primitives::AuthorityId> for Runtime {
 		fn grandpa_authorities() -> Vec<(GrandpaId, u64)> {
 			Grandpa::grandpa_authorities()
 		}

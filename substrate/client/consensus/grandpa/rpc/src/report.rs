@@ -24,35 +24,38 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use sc_consensus_grandpa::{report, AuthorityId, SharedAuthoritySet, SharedVoterState};
+use sc_consensus_grandpa::{
+	report, AuthorityId, GrandpaAuthorityId, SharedAuthoritySet, SharedVoterState,
+};
 
 use crate::error::Error;
 
 /// Utility trait to get reporting data for the current GRANDPA authority set.
-pub trait ReportAuthoritySet {
-	fn get(&self) -> (u64, HashSet<AuthorityId>);
+pub trait ReportAuthoritySet<Id: GrandpaAuthorityId = AuthorityId> {
+	fn get(&self) -> (u64, HashSet<Id>);
 }
 
 /// Utility trait to get reporting data for the current GRANDPA voter state.
-pub trait ReportVoterState {
-	fn get(&self) -> Option<report::VoterState<AuthorityId>>;
+pub trait ReportVoterState<Id: GrandpaAuthorityId = AuthorityId> {
+	fn get(&self) -> Option<report::VoterState<Id>>;
 }
 
-impl<H, N> ReportAuthoritySet for SharedAuthoritySet<H, N>
+impl<H, N, Id> ReportAuthoritySet<Id> for SharedAuthoritySet<H, N, Id>
 where
 	N: Add<Output = N> + Ord + Clone + Debug,
 	H: Clone + Debug + Eq,
+	Id: GrandpaAuthorityId,
 {
-	fn get(&self) -> (u64, HashSet<AuthorityId>) {
-		let current_voters: HashSet<AuthorityId> =
+	fn get(&self) -> (u64, HashSet<Id>) {
+		let current_voters: HashSet<Id> =
 			self.current_authorities().iter().map(|p| p.0.clone()).collect();
 
 		(self.set_id(), current_voters)
 	}
 }
 
-impl ReportVoterState for SharedVoterState {
-	fn get(&self) -> Option<report::VoterState<AuthorityId>> {
+impl<Id: GrandpaAuthorityId> ReportVoterState<Id> for SharedVoterState<Id> {
+	fn get(&self) -> Option<report::VoterState<Id>> {
 		self.voter_state()
 	}
 }
@@ -61,14 +64,14 @@ impl ReportVoterState for SharedVoterState {
 #[serde(rename_all = "camelCase")]
 struct Prevotes {
 	current_weight: u32,
-	missing: BTreeSet<AuthorityId>,
+	missing: BTreeSet<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Precommits {
 	current_weight: u32,
-	missing: BTreeSet<AuthorityId>,
+	missing: BTreeSet<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,16 +85,16 @@ struct RoundState {
 }
 
 impl RoundState {
-	fn from(
+	fn from<Id: GrandpaAuthorityId>(
 		round: u64,
-		round_state: &report::RoundState<AuthorityId>,
-		voters: &HashSet<AuthorityId>,
+		round_state: &report::RoundState<Id>,
+		voters: &HashSet<Id>,
 	) -> Result<Self, Error> {
 		let prevotes = &round_state.prevote_ids;
-		let missing_prevotes = voters.difference(prevotes).cloned().collect();
+		let missing_prevotes = voters.difference(prevotes).map(Id::display_id).collect();
 
 		let precommits = &round_state.precommit_ids;
-		let missing_precommits = voters.difference(precommits).cloned().collect();
+		let missing_precommits = voters.difference(precommits).map(Id::display_id).collect();
 
 		Ok(Self {
 			round: round.try_into()?,
@@ -120,13 +123,14 @@ pub struct ReportedRoundStates {
 }
 
 impl ReportedRoundStates {
-	pub fn from<AuthoritySet, VoterState>(
+	pub fn from<Id, AuthoritySet, VoterState>(
 		authority_set: &AuthoritySet,
 		voter_state: &VoterState,
 	) -> Result<Self, Error>
 	where
-		AuthoritySet: ReportAuthoritySet,
-		VoterState: ReportVoterState,
+		Id: GrandpaAuthorityId,
+		AuthoritySet: ReportAuthoritySet<Id>,
+		VoterState: ReportVoterState<Id>,
 	{
 		let voter_state = voter_state.get().ok_or(Error::EndpointNotReady)?;
 

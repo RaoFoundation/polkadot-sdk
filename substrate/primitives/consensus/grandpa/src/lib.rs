@@ -99,6 +99,11 @@ pub trait GrandpaAuthorityId:
 	/// True only for the legacy untagged Ed25519 [`AuthorityId`] scheme.
 	const IS_LEGACY_ED25519: bool = false;
 
+	/// Maximum GRANDPA gossip notification size in bytes for this authority identity scheme.
+	/// Defaults to 4 MiB for non-legacy/PQ schemes so large catch-up messages (e.g. 100+ ML-DSA-65
+	/// prevotes and precommits) fit comfortably; legacy Ed25519 overrides this to 1 MiB.
+	const MAX_NOTIFICATION_SIZE: u64 = 4 * 1024 * 1024;
+
 	/// Cryptographic scheme identifier passed to `Keystore::sign_with`.
 	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId;
 
@@ -146,6 +151,8 @@ impl GrandpaAuthorityId for AuthorityId {
 	type GrandpaSignature = AuthoritySignature;
 
 	const IS_LEGACY_ED25519: bool = true;
+
+	const MAX_NOTIFICATION_SIZE: u64 = 1024 * 1024;
 
 	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId {
 		sp_core::ed25519::CRYPTO_ID

@@ -140,7 +140,7 @@ impl_runtime_apis! {
 		}
 	}
 
-	impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
+	impl sp_consensus_grandpa::GrandpaApi<Block, sp_consensus_grandpa::AuthorityId> for Runtime {
 		fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
 			Grandpa::grandpa_authorities()
 		}

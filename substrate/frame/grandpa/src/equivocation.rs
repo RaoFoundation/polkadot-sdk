@@ -40,7 +40,7 @@ use codec::{self as codec, Decode, Encode};
 use frame_support::traits::{Get, KeyOwnerProofSystem};
 use frame_system::pallet_prelude::BlockNumberFor;
 use log::{error, info};
-use sp_consensus_grandpa::{EquivocationProof, GrandpaAuthorityId, RoundNumber, SetId, KEY_TYPE};
+use sp_consensus_grandpa::{EquivocationProof, GrandpaAuthorityId, RoundNumber, SetId};
 use sp_runtime::{
 	transaction_validity::{
 		InvalidTransaction, TransactionPriority, TransactionSource, TransactionValidity,
@@ -183,7 +183,7 @@ where
 		let (equivocation_proof, key_owner_proof) = evidence;
 
 		// Check the membership proof to extract the offender's id
-		let key = (KEY_TYPE, equivocation_proof.offender().clone());
+		let key = (<T::AuthorityId as GrandpaAuthorityId>::KEY_TYPE, equivocation_proof.offender().clone());
 		let offender = P::check_proof(key, key_owner_proof).ok_or(InvalidTransaction::BadProof)?;
 
 		// Check if the offence has already been reported, and if so then we can discard the report.
@@ -229,8 +229,9 @@ where
 		}
 
 		// Validate the key ownership proof extracting the id of the offender.
-		let offender = P::check_proof((KEY_TYPE, offender), key_owner_proof)
-			.ok_or(Error::<T>::InvalidKeyOwnershipProof)?;
+		let offender =
+			P::check_proof((<T::AuthorityId as GrandpaAuthorityId>::KEY_TYPE, offender), key_owner_proof)
+				.ok_or(Error::<T>::InvalidKeyOwnershipProof)?;
 
 		// Fetch the current and previous sets last session index.
 		// For genesis set there's no previous set.

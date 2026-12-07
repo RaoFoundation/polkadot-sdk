@@ -56,7 +56,7 @@
 
 #![warn(missing_docs)]
 
-use codec::{Decode, DecodeAll};
+use codec::DecodeAll;
 use futures::{prelude::*, StreamExt};
 use log::{debug, error, info};
 use parking_lot::RwLock;
@@ -74,9 +74,7 @@ use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver};
 use sp_api::ProvideRuntimeApi;
 use sp_blockchain::{Error as ClientError, HeaderBackend, HeaderMetadata, Result as ClientResult};
 use sp_consensus::SelectChain;
-use sp_consensus_grandpa::{
-	AuthorityList, GrandpaAuthorityId, SetId, CLIENT_LOG_TARGET as LOG_TARGET,
-};
+use sp_consensus_grandpa::{AuthorityList, SetId, CLIENT_LOG_TARGET as LOG_TARGET};
 use sp_core::traits::CallContext;
 use sp_keystore::KeystorePtr;
 use sp_runtime::{
@@ -149,8 +147,8 @@ use until_imported::UntilGlobalMessageBlocksImported;
 
 // Re-export these two because it's just so damn convenient.
 pub use sp_consensus_grandpa::{
-	AuthorityId, AuthorityPair, CatchUp, Commit, CompactCommit, GrandpaApi, Message, Precommit,
-	Prevote, PrimaryPropose, ScheduledChange, SignedMessage,
+	AuthorityId, AuthorityPair, CatchUp, Commit, CompactCommit, GrandpaApi, GrandpaAuthorityId,
+	Message, Precommit, Prevote, PrimaryPropose, ScheduledChange, SignedMessage,
 };
 use std::{collections::HashSet, marker::PhantomData};
 
@@ -477,6 +475,29 @@ pub trait GenesisAuthoritySetProvider<Block: BlockT, Id: GrandpaAuthorityId = Au
 	fn get(&self) -> Result<AuthorityList<Id>, ClientError>;
 }
 
+/// Decode raw `GrandpaApi_grandpa_authorities` bytes strictly consuming the entire buffer.
+///
+/// Tries `AuthorityList<Id>` via `DecodeAll` first, and for non-legacy `Id` falls back to
+/// `AuthorityList<AuthorityId>` via `DecodeAll` with complete lossless conversion. Never falls
+/// back to prefix-only `Decode`, so shifted/trailing-byte payloads are always rejected.
+pub(crate) fn decode_grandpa_authorities<Id: GrandpaAuthorityId>(
+	raw: &[u8],
+) -> Result<AuthorityList<Id>, codec::Error> {
+	match AuthorityList::<Id>::decode_all(&mut &raw[..]) {
+		Ok(authorities) => Ok(authorities),
+		Err(err) if !Id::IS_LEGACY_ED25519 => {
+			let legacy = AuthorityList::<AuthorityId>::decode_all(&mut &raw[..])
+				.map_err(|_| err)?;
+			legacy
+				.into_iter()
+				.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
+				.collect::<Option<AuthorityList<Id>>>()
+				.ok_or_else(|| "Legacy Ed25519 authority conversion unsupported".into())
+		},
+		Err(err) => Err(err),
+	}
+}
+
 impl<Block: BlockT, E, Client, Id: GrandpaAuthorityId> GenesisAuthoritySetProvider<Block, Id>
 	for Arc<Client>
 where
@@ -492,23 +513,7 @@ where
 				CallContext::Offchain,
 			)
 			.and_then(|call_result| {
-				if let Ok(authorities) = AuthorityList::<Id>::decode_all(&mut &call_result[..]) {
-					return Ok(authorities)
-				}
-				if !Id::IS_LEGACY_ED25519 {
-					if let Ok(legacy) =
-						AuthorityList::<AuthorityId>::decode_all(&mut &call_result[..])
-					{
-						if let Some(converted) = legacy
-							.into_iter()
-							.map(|(id, w)| Id::from_legacy_ed25519(id).map(|id| (id, w)))
-							.collect::<Option<AuthorityList<Id>>>()
-						{
-							return Ok(converted)
-						}
-					}
-				}
-				Decode::decode(&mut &call_result[..]).map_err(|err| {
+				decode_grandpa_authorities::<Id>(&call_result).map_err(|err| {
 					ClientError::CallResultDecode(
 						"failed to decode GRANDPA authorities set proof",
 						err,
@@ -813,12 +818,29 @@ pub fn grandpa_peers_set_config<B: BlockT, N: NetworkBackend<B, <B as BlockT>::H
 	metrics: sc_network::service::NotificationMetrics,
 	peer_store_handle: Arc<dyn sc_network::peer_store::PeerStoreProvider>,
 ) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>) {
+	grandpa_peers_set_config_generic::<B, N, AuthorityId>(
+		protocol_name,
+		metrics,
+		peer_store_handle,
+	)
+}
+
+/// Same as [`grandpa_peers_set_config`], sizing `max_notification_size` from `Id::MAX_NOTIFICATION_SIZE`
+/// so post-quantum catch-up messages (which can exceed 1 MiB for larger sets) propagate reliably.
+pub fn grandpa_peers_set_config_generic<
+	B: BlockT,
+	N: NetworkBackend<B, <B as BlockT>::Hash>,
+	Id: GrandpaAuthorityId,
+>(
+	protocol_name: ProtocolName,
+	metrics: sc_network::service::NotificationMetrics,
+	peer_store_handle: Arc<dyn sc_network::peer_store::PeerStoreProvider>,
+) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>) {
 	use communication::grandpa_protocol_name;
 	N::notification_config(
 		protocol_name,
 		grandpa_protocol_name::LEGACY_NAMES.iter().map(|&n| n.into()).collect(),
-		// Notifications reach ~256kiB in size at the time of writing on Kusama and Polkadot.
-		1024 * 1024,
+		Id::MAX_NOTIFICATION_SIZE.max(1024 * 1024),
 		None,
 		sc_network::config::SetConfig {
 			in_peers: 0,
