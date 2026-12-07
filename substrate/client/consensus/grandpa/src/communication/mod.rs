@@ -817,20 +817,40 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
 			let cached_signed = if let Some(ref store) = self.signed_vote_store {
 				match store.get_signed_vote(&aux_key) {
 					Ok(Some(raw)) => {
-						SignedMessage::<Block::Header, Id::GrandpaSignature, Id>::decode_all(
-							&mut &raw[..],
-						)
-						.ok()
-						.filter(|cached| {
-							cached.id == *keystore.local_id() && cached.message == msg && {
-								let payload = sp_consensus_grandpa::localized_payload(
-									self.round,
-									self.set_id,
-									&cached.message,
-								);
-								keystore.local_id().verify_signature(&payload, &cached.signature)
-							}
-						})
+						let cached =
+							SignedMessage::<Block::Header, Id::GrandpaSignature, Id>::decode_all(
+								&mut &raw[..],
+							)
+							.map_err(|e| {
+								Error::Safety(format!(
+									"Corrupt persisted GRANDPA signed vote for round {}: {:?}",
+									self.round, e
+								))
+							})?;
+						if cached.id != *keystore.local_id() {
+							return Err(Error::Safety(format!(
+								"Persisted GRANDPA signed vote authority mismatch for round {}",
+								self.round
+							)));
+						}
+						if cached.message != msg {
+							return Err(Error::Safety(format!(
+								"Conflicting persisted GRANDPA signed vote for round {}: refusing to equivocate",
+								self.round
+							)));
+						}
+						let payload = sp_consensus_grandpa::localized_payload(
+							self.round,
+							self.set_id,
+							&cached.message,
+						);
+						if !keystore.local_id().verify_signature(&payload, &cached.signature) {
+							return Err(Error::Safety(format!(
+								"Invalid signature in persisted GRANDPA signed vote for round {}",
+								self.round
+							)));
+						}
+						Some(cached)
 					},
 					Ok(None) => None,
 					Err(e) => {
