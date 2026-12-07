@@ -498,6 +498,29 @@ pub(crate) fn decode_grandpa_authorities<Id: GrandpaAuthorityId>(
 	}
 }
 
+/// Call the versioned GRANDPA authorities runtime API (`GrandpaApi_grandpa_authorities_v4` when
+/// available for parameterized authority types, falling back to legacy v3
+/// `GrandpaApi_grandpa_authorities` for pre-v4 historical runtimes).
+pub(crate) fn call_grandpa_authorities<Block: BlockT, Id: GrandpaAuthorityId, E: CallExecutor<Block>>(
+	executor: &E,
+	at_hash: Block::Hash,
+) -> Result<AuthorityList<Id>, ClientError> {
+	if !Id::IS_LEGACY_ED25519 {
+		if let Ok(raw) =
+			executor.call(at_hash, "GrandpaApi_grandpa_authorities_v4", &[], CallContext::Offchain)
+		{
+			return AuthorityList::<Id>::decode_all(&mut &raw[..]).map_err(|err| {
+				ClientError::CallResultDecode("failed to decode GRANDPA v4 authorities set", err)
+			})
+		}
+	}
+	let raw =
+		executor.call(at_hash, "GrandpaApi_grandpa_authorities", &[], CallContext::Offchain)?;
+	decode_grandpa_authorities::<Id>(&raw).map_err(|err| {
+		ClientError::CallResultDecode("failed to decode GRANDPA authorities set proof", err)
+	})
+}
+
 impl<Block: BlockT, E, Client, Id: GrandpaAuthorityId> GenesisAuthoritySetProvider<Block, Id>
 	for Arc<Client>
 where
@@ -505,21 +528,8 @@ where
 	Client: ExecutorProvider<Block, Executor = E> + HeaderBackend<Block>,
 {
 	fn get(&self) -> Result<AuthorityList<Id>, ClientError> {
-		self.executor()
-			.call(
-				self.expect_block_hash_from_id(&BlockId::Number(Zero::zero()))?,
-				"GrandpaApi_grandpa_authorities",
-				&[],
-				CallContext::Offchain,
-			)
-			.and_then(|call_result| {
-				decode_grandpa_authorities::<Id>(&call_result).map_err(|err| {
-					ClientError::CallResultDecode(
-						"failed to decode GRANDPA authorities set proof",
-						err,
-					)
-				})
-			})
+		let genesis_hash = self.expect_block_hash_from_id(&BlockId::Number(Zero::zero()))?;
+		call_grandpa_authorities::<Block, Id, E>(self.executor(), genesis_hash)
 	}
 }
 
@@ -818,29 +828,11 @@ pub fn grandpa_peers_set_config<B: BlockT, N: NetworkBackend<B, <B as BlockT>::H
 	metrics: sc_network::service::NotificationMetrics,
 	peer_store_handle: Arc<dyn sc_network::peer_store::PeerStoreProvider>,
 ) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>) {
-	grandpa_peers_set_config_generic::<B, N, AuthorityId>(
-		protocol_name,
-		metrics,
-		peer_store_handle,
-	)
-}
-
-/// Same as [`grandpa_peers_set_config`], sizing `max_notification_size` from `Id::MAX_NOTIFICATION_SIZE`
-/// so post-quantum catch-up messages (which can exceed 1 MiB for larger sets) propagate reliably.
-pub fn grandpa_peers_set_config_generic<
-	B: BlockT,
-	N: NetworkBackend<B, <B as BlockT>::Hash>,
-	Id: GrandpaAuthorityId,
->(
-	protocol_name: ProtocolName,
-	metrics: sc_network::service::NotificationMetrics,
-	peer_store_handle: Arc<dyn sc_network::peer_store::PeerStoreProvider>,
-) -> (N::NotificationProtocolConfig, Box<dyn NotificationService>) {
 	use communication::grandpa_protocol_name;
 	N::notification_config(
 		protocol_name,
 		grandpa_protocol_name::LEGACY_NAMES.iter().map(|&n| n.into()).collect(),
-		Id::MAX_NOTIFICATION_SIZE.max(1024 * 1024),
+		1024 * 1024,
 		None,
 		sc_network::config::SetConfig {
 			in_peers: 0,
@@ -1305,7 +1297,11 @@ fn local_authority_id<Id: GrandpaAuthorityId>(
 	keystore.and_then(|keystore| {
 		voters
 			.iter()
-			.find(|(p, _)| keystore.has_keys(&[(p.raw_public_bytes().to_vec(), Id::KEY_TYPE)]))
+			.find(|(p, _)| {
+				let lookup_key =
+					if Id::IS_LEGACY_ED25519 { p.raw_public_bytes().to_vec() } else { p.encode() };
+				keystore.has_keys(&[(lookup_key, Id::KEY_TYPE)])
+			})
 			.map(|(p, _)| p.clone())
 	})
 }

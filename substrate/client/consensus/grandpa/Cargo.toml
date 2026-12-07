@@ -73,14 +73,10 @@ sp-core.default-features = true
 sp-core.workspace = true
 sp-crypto-hashing.default-features = true
 sp-crypto-hashing.workspace = true
-sp-externalities.default-features = true
-sp-externalities.workspace = true
 sp-keystore.default-features = true
 sp-keystore.workspace = true
 sp-runtime.default-features = true
 sp-runtime.workspace = true
-sp-state-machine.default-features = true
-sp-state-machine.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]

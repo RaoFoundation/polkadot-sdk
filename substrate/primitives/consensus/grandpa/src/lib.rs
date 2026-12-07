@@ -99,11 +99,6 @@ pub trait GrandpaAuthorityId:
 	/// True only for the legacy untagged Ed25519 [`AuthorityId`] scheme.
 	const IS_LEGACY_ED25519: bool = false;
 
-	/// Maximum GRANDPA gossip notification size in bytes for this authority identity scheme.
-	/// Defaults to 4 MiB for non-legacy/PQ schemes so large catch-up messages (e.g. 100+ ML-DSA-65
-	/// prevotes and precommits) fit comfortably; legacy Ed25519 overrides this to 1 MiB.
-	const MAX_NOTIFICATION_SIZE: u64 = 4 * 1024 * 1024;
-
 	/// Cryptographic scheme identifier passed to `Keystore::sign_with`.
 	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId;
 
@@ -151,8 +146,6 @@ impl GrandpaAuthorityId for AuthorityId {
 	type GrandpaSignature = AuthoritySignature;
 
 	const IS_LEGACY_ED25519: bool = true;
-
-	const MAX_NOTIFICATION_SIZE: u64 = 1024 * 1024;
 
 	fn crypto_id(&self) -> sp_core::crypto::CryptoTypeId {
 		sp_core::ed25519::CRYPTO_ID
@@ -459,7 +452,7 @@ where
 			}
 
 			// check signatures on both votes are valid
-			let valid_first = check_message_signature_generic(
+			let valid_first = check_message_signature(
 				&$message($equivocation.first.0),
 				&$equivocation.identity,
 				&$equivocation.first.1,
@@ -467,7 +460,7 @@ where
 				report.set_id,
 			);
 
-			let valid_second = check_message_signature_generic(
+			let valid_second = check_message_signature(
 				&$message($equivocation.second.0),
 				&$equivocation.identity,
 				&$equivocation.second.1,
@@ -511,22 +504,7 @@ pub fn localized_payload_with_buffer<E: Encode>(
 
 /// Check a message signature by encoding the message as a localized payload and
 /// verifying the provided signature using the expected authority id.
-pub fn check_message_signature<H, N>(
-	message: &finality_grandpa::Message<H, N>,
-	id: &AuthorityId,
-	signature: &AuthoritySignature,
-	round: RoundNumber,
-	set_id: SetId,
-) -> bool
-where
-	H: Encode,
-	N: Encode,
-{
-	check_message_signature_with_buffer(message, id, signature, round, set_id, &mut Vec::new())
-}
-
-/// Generic message signature check parameterized over [`GrandpaAuthorityId`].
-pub fn check_message_signature_generic<H, N, Id>(
+pub fn check_message_signature<H, N, Id>(
 	message: &finality_grandpa::Message<H, N>,
 	id: &Id,
 	signature: &Id::GrandpaSignature,
@@ -538,37 +516,14 @@ where
 	N: Encode,
 	Id: GrandpaAuthorityId,
 {
-	check_message_signature_with_buffer_generic(
-		message,
-		id,
-		signature,
-		round,
-		set_id,
-		&mut Vec::new(),
-	)
+	check_message_signature_with_buffer(message, id, signature, round, set_id, &mut Vec::new())
 }
 
 /// Check a message signature by encoding the message as a localized payload and
 /// verifying the provided signature using the expected authority id.
 /// The encoding necessary to verify the signature will be done using the given
 /// buffer, the original content of the buffer will be cleared.
-pub fn check_message_signature_with_buffer<H, N>(
-	message: &finality_grandpa::Message<H, N>,
-	id: &AuthorityId,
-	signature: &AuthoritySignature,
-	round: RoundNumber,
-	set_id: SetId,
-	buf: &mut Vec<u8>,
-) -> bool
-where
-	H: Encode,
-	N: Encode,
-{
-	check_message_signature_with_buffer_generic(message, id, signature, round, set_id, buf)
-}
-
-/// Generic buffered message signature check parameterized over [`GrandpaAuthorityId`].
-pub fn check_message_signature_with_buffer_generic<H, N, Id>(
+pub fn check_message_signature_with_buffer<H, N, Id>(
 	message: &finality_grandpa::Message<H, N>,
 	id: &Id,
 	signature: &Id::GrandpaSignature,
@@ -596,23 +551,7 @@ where
 
 /// Localizes the message to the given set and round and signs the payload.
 #[cfg(feature = "std")]
-pub fn sign_message<H, N>(
-	keystore: KeystorePtr,
-	message: finality_grandpa::Message<H, N>,
-	public: AuthorityId,
-	round: RoundNumber,
-	set_id: SetId,
-) -> Option<finality_grandpa::SignedMessage<H, N, AuthoritySignature, AuthorityId>>
-where
-	H: Encode,
-	N: Encode,
-{
-	sign_message_generic(keystore, message, public, round, set_id)
-}
-
-/// Generic version of [`sign_message`] using `Keystore::sign_with` and [`GrandpaAuthorityId`].
-#[cfg(feature = "std")]
-pub fn sign_message_generic<H, N, Id>(
+pub fn sign_message<H, N, Id>(
 	keystore: KeystorePtr,
 	message: finality_grandpa::Message<H, N>,
 	public: Id,
@@ -652,18 +591,24 @@ sp_api::decl_runtime_apis! {
 	/// applied in the runtime after those N blocks have passed.
 	///
 	/// The consensus protocol will coordinate the handoff externally.
-	#[api_version(3)]
+	#[api_version(4)]
 	pub trait GrandpaApi<Id = AuthorityId>
 	where
 		Id: GrandpaAuthorityId,
 	{
-		/// Get the current GRANDPA authorities and weights. This should not change except
-		/// for when changes are scheduled and the corresponding delay has passed.
+		/// Get the legacy v3 untagged Ed25519 GRANDPA authorities and weights.
+		///
+		/// Returns the legacy Ed25519 authority list while all active authorities are Ed25519,
+		/// or an empty list once any non-Ed25519 authority is active so pre-upgrade peers fail
+		/// closed rather than mis-decoding tagged keys.
+		fn grandpa_authorities() -> AuthorityList<AuthorityId>;
+
+		/// Get the current parameterized GRANDPA authorities and weights (v4+).
 		///
 		/// When called at block B, it will return the set of authorities that should be
 		/// used to finalize descendants of this block (B+1, B+2, ...). The block B itself
 		/// is finalized by the authorities from block B-1.
-		fn grandpa_authorities() -> AuthorityList<Id>;
+		fn grandpa_authorities_v4() -> AuthorityList<Id>;
 
 		/// Submits an unsigned extrinsic to report an equivocation. The caller
 		/// must provide the equivocation proof and a key ownership proof

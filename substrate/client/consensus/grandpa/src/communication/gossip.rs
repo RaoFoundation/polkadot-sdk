@@ -86,7 +86,7 @@
 //! We only send polite messages to peers,
 
 use ahash::{AHashMap, AHashSet};
-use codec::{Decode, DecodeAll, Encode};
+use codec::{Decode, Encode};
 use log::{debug, trace};
 use prometheus_endpoint::{register, CounterVec, Opts, PrometheusError, Registry, U64};
 use rand::seq::SliceRandom;
@@ -344,102 +344,114 @@ pub(crate) enum GossipMessage<Block: BlockT, Id: GrandpaAuthorityId = AuthorityI
 	CatchUp(FullCatchUpMessage<Block, Id>),
 }
 
-impl<Block: BlockT, Id: GrandpaAuthorityId> GossipMessage<Block, Id> {
-	/// Encode in legacy Ed25519 wire format when all contained keys/signatures are legacy Ed25519.
-	pub(crate) fn encode_wire(&self) -> Vec<u8> {
-		if !Id::IS_LEGACY_ED25519 {
-			match self {
-				GossipMessage::Vote(v) =>
-					if let (Some(id), Some(sig)) = (
-						v.message.id.as_legacy_ed25519(),
-						Id::as_legacy_ed25519_sig(&v.message.signature),
-					) {
-						return GossipMessage::<Block, AuthorityId>::Vote(VoteMessage {
-							round: v.round,
-							set_id: v.set_id,
-							message: finality_grandpa::SignedMessage {
-								message: v.message.message.clone(),
-								signature: sig,
-								id,
-							},
-						})
-						.encode()
-					},
-				GossipMessage::Commit(c) => {
-					let legacy_auth: Option<Vec<_>> = c
-						.message
-						.auth_data
-						.iter()
-						.map(|(sig, id)| Some((Id::as_legacy_ed25519_sig(sig)?, id.as_legacy_ed25519()?)))
-						.collect();
-					if let Some(auth_data) = legacy_auth {
-						return GossipMessage::<Block, AuthorityId>::Commit(FullCommitMessage {
-							round: c.round,
-							set_id: c.set_id,
-							message: finality_grandpa::CompactCommit {
-								target_hash: c.message.target_hash,
-								target_number: c.message.target_number,
-								precommits: c.message.precommits.clone(),
-								auth_data,
-							},
-						})
-						.encode()
-					}
-				},
-				GossipMessage::CatchUp(cu) => {
-					let legacy_prevotes: Option<Vec<_>> = cu
-						.message
-						.prevotes
-						.iter()
-						.map(|v| {
-							Some(finality_grandpa::SignedPrevote {
-								prevote: v.prevote.clone(),
-								signature: Id::as_legacy_ed25519_sig(&v.signature)?,
-								id: v.id.as_legacy_ed25519()?,
-							})
-						})
-						.collect();
-					let legacy_precommits: Option<Vec<_>> = cu
-						.message
-						.precommits
-						.iter()
-						.map(|v| {
-							Some(finality_grandpa::SignedPrecommit {
-								precommit: v.precommit.clone(),
-								signature: Id::as_legacy_ed25519_sig(&v.signature)?,
-								id: v.id.as_legacy_ed25519()?,
-							})
-						})
-						.collect();
-					if let (Some(prevotes), Some(precommits)) = (legacy_prevotes, legacy_precommits)
-					{
-						return GossipMessage::<Block, AuthorityId>::CatchUp(FullCatchUpMessage {
-							set_id: cu.set_id,
-							message: finality_grandpa::CatchUp {
-								round_number: cu.message.round_number,
-								prevotes,
-								precommits,
-								base_hash: cu.message.base_hash,
-								base_number: cu.message.base_number,
-							},
-						})
-						.encode()
-					}
-				},
-				GossipMessage::Neighbor(_) | GossipMessage::CatchUpRequest(_) => {},
-			}
-		}
-		self.encode()
-	}
+/// Upper bounds on decoded gossip vote vectors to prevent memory amplification DoS before
+/// voter-set validation runs.
+const MAX_GOSSIP_VOTES: usize = 1024;
+const MAX_GOSSIP_DECODED_BYTES: usize = 2 * 1024 * 1024;
 
-	/// Decode a gossip message, falling back to the legacy Ed25519 wire format when appropriate.
+fn decode_bounded_gossip_vec<T: Decode>(
+	input: &mut &[u8],
+	max_items: usize,
+	max_bytes: usize,
+) -> Result<Vec<T>, codec::Error> {
+	let len = codec::Compact::<u32>::decode(input)?.0 as usize;
+	if len > max_items || len.saturating_mul(core::mem::size_of::<T>()) > max_bytes {
+		return Err("gossip vector exceeds bounded limit".into())
+	}
+	let mut items = Vec::with_capacity(len);
+	for _ in 0..len {
+		items.push(T::decode(input)?);
+	}
+	Ok(items)
+}
+
+fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
+	bytes: &[u8],
+) -> Result<GossipMessage<Block, TId>, codec::Error> {
+	if bytes.len() > 1024 * 1024 {
+		return Err("gossip message exceeds 1 MiB limit".into())
+	}
+	let mut input = bytes;
+	let tag = u8::decode(&mut input)?;
+	let msg = match tag {
+		0 => GossipMessage::Vote(VoteMessage::<Block, TId>::decode(&mut input)?),
+		1 => {
+			let round = Round::decode(&mut input)?;
+			let set_id = SetId::decode(&mut input)?;
+			let target_hash = Block::Hash::decode(&mut input)?;
+			let target_number = NumberFor::<Block>::decode(&mut input)?;
+			let precommits: Vec<finality_grandpa::Precommit<Block::Hash, NumberFor<Block>>> =
+				decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			let auth_data: Vec<(TId::GrandpaSignature, TId)> =
+				decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			if precommits.len() != auth_data.len() {
+				return Err("commit precommits/auth_data length mismatch".into())
+			}
+			GossipMessage::Commit(FullCommitMessage {
+				round,
+				set_id,
+				message: finality_grandpa::CompactCommit {
+					target_hash,
+					target_number,
+					precommits,
+					auth_data,
+				},
+			})
+		},
+		2 => GossipMessage::Neighbor(VersionedNeighborPacket::<NumberFor<Block>>::decode(
+			&mut input,
+		)?),
+		3 => GossipMessage::CatchUpRequest(CatchUpRequestMessage::decode(&mut input)?),
+		4 => {
+			let set_id = SetId::decode(&mut input)?;
+			let round_number = u64::decode(&mut input)?;
+			let prevotes: Vec<
+				finality_grandpa::SignedPrevote<
+					Block::Hash,
+					NumberFor<Block>,
+					TId::GrandpaSignature,
+					TId,
+				>,
+			> = decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			let precommits: Vec<
+				finality_grandpa::SignedPrecommit<
+					Block::Hash,
+					NumberFor<Block>,
+					TId::GrandpaSignature,
+					TId,
+				>,
+			> = decode_bounded_gossip_vec(&mut input, MAX_GOSSIP_VOTES, MAX_GOSSIP_DECODED_BYTES)?;
+			let base_hash = Block::Hash::decode(&mut input)?;
+			let base_number = NumberFor::<Block>::decode(&mut input)?;
+			GossipMessage::CatchUp(FullCatchUpMessage {
+				set_id,
+				message: finality_grandpa::CatchUp {
+					round_number,
+					prevotes,
+					precommits,
+					base_hash,
+					base_number,
+				},
+			})
+		},
+		_ => return Err("invalid GossipMessage discriminant".into()),
+	};
+	if !input.is_empty() {
+		return Err("trailing bytes after GossipMessage".into())
+	}
+	Ok(msg)
+}
+
+impl<Block: BlockT, Id: GrandpaAuthorityId> GossipMessage<Block, Id> {
+	/// Decode a gossip message with bounded entry counts and decoded memory on both standard
+	/// and legacy Ed25519 decoding paths.
 	pub(crate) fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
-		let primary_err = match Self::decode_all(&mut &bytes[..]) {
+		let primary_err = match decode_bounded_gossip_message::<Block, Id>(bytes) {
 			Ok(msg) => return Ok(msg),
 			Err(err) => err,
 		};
 		if !Id::IS_LEGACY_ED25519 {
-			if let Ok(legacy) = GossipMessage::<Block, AuthorityId>::decode_all(&mut &bytes[..]) {
+			if let Ok(legacy) = decode_bounded_gossip_message::<Block, AuthorityId>(bytes) {
 				let converted = match legacy {
 					GossipMessage::Vote(v) =>
 						if let (Some(id), Some(sig)) = (
@@ -459,67 +471,104 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> GossipMessage<Block, Id> {
 							None
 						},
 					GossipMessage::Commit(c) => {
-						let auth_data: Option<Vec<_>> = c
+						let target_bytes = c
 							.message
 							.auth_data
-							.into_iter()
-							.map(|(sig, id)| {
-								Some((Id::from_legacy_ed25519_sig(sig)?, Id::from_legacy_ed25519(id)?))
+							.len()
+							.saturating_mul(core::mem::size_of::<(Id::GrandpaSignature, Id)>());
+						if target_bytes > MAX_GOSSIP_DECODED_BYTES {
+							None
+						} else {
+							let auth_data: Option<Vec<_>> = c
+								.message
+								.auth_data
+								.into_iter()
+								.map(|(sig, id)| {
+									Some((
+										Id::from_legacy_ed25519_sig(sig)?,
+										Id::from_legacy_ed25519(id)?,
+									))
+								})
+								.collect();
+							auth_data.map(|auth_data| {
+								GossipMessage::Commit(FullCommitMessage {
+									round: c.round,
+									set_id: c.set_id,
+									message: finality_grandpa::CompactCommit {
+										target_hash: c.message.target_hash,
+										target_number: c.message.target_number,
+										precommits: c.message.precommits,
+										auth_data,
+									},
+								})
 							})
-							.collect();
-						auth_data.map(|auth_data| {
-							GossipMessage::Commit(FullCommitMessage {
-								round: c.round,
-								set_id: c.set_id,
-								message: finality_grandpa::CompactCommit {
-									target_hash: c.message.target_hash,
-									target_number: c.message.target_number,
-									precommits: c.message.precommits,
-									auth_data,
-								},
-							})
-						})
+						}
 					},
 					GossipMessage::Neighbor(n) => Some(GossipMessage::Neighbor(n)),
 					GossipMessage::CatchUpRequest(r) => Some(GossipMessage::CatchUpRequest(r)),
 					GossipMessage::CatchUp(cu) => {
-						let prevotes: Option<Vec<_>> = cu
-							.message
-							.prevotes
-							.into_iter()
-							.map(|v| {
-								Some(finality_grandpa::SignedPrevote {
-									prevote: v.prevote,
-									signature: Id::from_legacy_ed25519_sig(v.signature)?,
-									id: Id::from_legacy_ed25519(v.id)?,
+						let prevote_bytes = cu.message.prevotes.len().saturating_mul(
+							core::mem::size_of::<
+								finality_grandpa::SignedPrevote<
+									Block::Hash,
+									NumberFor<Block>,
+									Id::GrandpaSignature,
+									Id,
+								>,
+							>(),
+						);
+						let precommit_bytes = cu.message.precommits.len().saturating_mul(
+							core::mem::size_of::<
+								finality_grandpa::SignedPrecommit<
+									Block::Hash,
+									NumberFor<Block>,
+									Id::GrandpaSignature,
+									Id,
+								>,
+							>(),
+						);
+						if prevote_bytes.saturating_add(precommit_bytes) > MAX_GOSSIP_DECODED_BYTES
+						{
+							None
+						} else {
+							let prevotes: Option<Vec<_>> = cu
+								.message
+								.prevotes
+								.into_iter()
+								.map(|v| {
+									Some(finality_grandpa::SignedPrevote {
+										prevote: v.prevote,
+										signature: Id::from_legacy_ed25519_sig(v.signature)?,
+										id: Id::from_legacy_ed25519(v.id)?,
+									})
 								})
-							})
-							.collect();
-						let precommits: Option<Vec<_>> = cu
-							.message
-							.precommits
-							.into_iter()
-							.map(|v| {
-								Some(finality_grandpa::SignedPrecommit {
-									precommit: v.precommit,
-									signature: Id::from_legacy_ed25519_sig(v.signature)?,
-									id: Id::from_legacy_ed25519(v.id)?,
+								.collect();
+							let precommits: Option<Vec<_>> = cu
+								.message
+								.precommits
+								.into_iter()
+								.map(|v| {
+									Some(finality_grandpa::SignedPrecommit {
+										precommit: v.precommit,
+										signature: Id::from_legacy_ed25519_sig(v.signature)?,
+										id: Id::from_legacy_ed25519(v.id)?,
+									})
 								})
-							})
-							.collect();
-						match (prevotes, precommits) {
-							(Some(prevotes), Some(precommits)) =>
-								Some(GossipMessage::CatchUp(FullCatchUpMessage {
-									set_id: cu.set_id,
-									message: finality_grandpa::CatchUp {
-										round_number: cu.message.round_number,
-										prevotes,
-										precommits,
-										base_hash: cu.message.base_hash,
-										base_number: cu.message.base_number,
-									},
-								})),
-							_ => None,
+								.collect();
+							match (prevotes, precommits) {
+								(Some(prevotes), Some(precommits)) =>
+									Some(GossipMessage::CatchUp(FullCatchUpMessage {
+										set_id: cu.set_id,
+										message: finality_grandpa::CatchUp {
+											round_number: cu.message.round_number,
+											prevotes,
+											precommits,
+											base_hash: cu.message.base_hash,
+											base_number: cu.message.base_number,
+										},
+									})),
+								_ => None,
+							}
 						}
 					},
 				};
@@ -1115,7 +1164,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Inner<Block, Id> {
 			return Action::Discard(cost::UNKNOWN_VOTER)
 		}
 
-		if !sp_consensus_grandpa::check_message_signature_generic(
+		if !sp_consensus_grandpa::check_message_signature(
 			&full.message.message,
 			&full.message.id,
 			&full.message.signature,
@@ -1698,7 +1747,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> sc_network_gossip::Validator<Block>
 		};
 
 		if let Some(packet) = packet {
-			let packet_data = GossipMessage::<Block, Id>::from(packet).encode_wire();
+			let packet_data = GossipMessage::<Block, Id>::from(packet).encode();
 			context.send_message(who, packet_data);
 		}
 	}
@@ -1717,7 +1766,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> sc_network_gossip::Validator<Block>
 
 		// not with lock held!
 		if let Some(msg) = peer_reply {
-			context.send_message(who, msg.encode_wire());
+			context.send_message(who, msg.encode());
 		}
 
 		for topic in broadcast_topics {

@@ -17,7 +17,6 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::{
-	cell::RefCell,
 	collections::{BTreeMap, HashMap},
 	marker::PhantomData,
 	pin::Pin,
@@ -25,7 +24,7 @@ use std::{
 	time::Duration,
 };
 
-use codec::{Decode, DecodeAll, Encode};
+use codec::{Decode, Encode};
 use finality_grandpa::{
 	round::State as RoundState, voter, voter_set::VoterSet, BlockNumberOps, Error as GrandpaError,
 };
@@ -38,7 +37,6 @@ use prometheus_endpoint::{register, Counter, Gauge, PrometheusError, U64};
 use sc_client_api::{
 	backend::{apply_aux, Backend as BackendT},
 	utils::is_descendent_of,
-	CallExecutor,
 };
 use sc_telemetry::{telemetry, TelemetryHandle, CONSENSUS_DEBUG, CONSENSUS_INFO};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
@@ -46,13 +44,10 @@ use sp_api::ApiExt;
 use sp_blockchain::HeaderMetadata;
 use sp_consensus::SelectChain as SelectChainT;
 use sp_consensus_grandpa::{
-	AuthorityId, AuthorityList, AuthoritySignature, Equivocation, EquivocationProof, GrandpaApi,
-	GrandpaAuthorityId, OpaqueKeyOwnershipProof, RoundNumber, SetId, GRANDPA_ENGINE_ID,
+	AuthorityId, Equivocation, EquivocationProof, GrandpaApi, GrandpaAuthorityId, RoundNumber,
+	SetId, GRANDPA_ENGINE_ID,
 };
-use sp_core::traits::CallContext;
-use sp_externalities::Extensions;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero};
-use sp_state_machine::OverlayedChanges;
 
 use crate::{
 	authorities::{AuthoritySet, SharedAuthoritySet},
@@ -628,141 +623,45 @@ where
 			None => best_block_hash,
 		};
 
-		// Detect whether each block's runtime speaks the legacy untagged Ed25519 GRANDPA API
-		// independently for the historical ownership-proof block and the best submission block.
-		let runtime_uses_legacy_api = |at_hash: Block::Hash| -> Result<bool, Error> {
-			if Id::IS_LEGACY_ED25519 {
-				return Ok(false)
-			}
-			let raw = self.client.executor().call(
-				at_hash,
-				"GrandpaApi_grandpa_authorities",
-				&[],
-				CallContext::Offchain,
-			)?;
-			if AuthorityList::<Id>::decode_all(&mut &raw[..]).is_ok() {
-				return Ok(false)
-			}
-			Ok(AuthorityList::<AuthorityId>::decode_all(&mut &raw[..]).is_ok())
-		};
-
 		// generate key ownership proof at that block
-		let key_owner_proof = if runtime_uses_legacy_api(current_set_latest_hash)? {
-			let Some(legacy_offender) = equivocation.offender().as_legacy_ed25519() else {
+		let key_owner_proof = match self
+			.client
+			.runtime_api()
+			.generate_key_ownership_proof(
+				current_set_latest_hash,
+				authority_set.set_id,
+				equivocation.offender().clone(),
+			)
+			.map_err(Error::RuntimeApi)?
+		{
+			Some(proof) => proof,
+			None => {
 				debug!(
 					target: LOG_TARGET,
-					"Equivocation offender is non-Ed25519 and cannot exist in legacy runtime set."
+					"Equivocation offender is not part of the authority set."
 				);
 				return Ok(())
-			};
-			let raw = self.client.executor().call(
-				current_set_latest_hash,
-				"GrandpaApi_generate_key_ownership_proof",
-				&(authority_set.set_id, legacy_offender).encode(),
-				CallContext::Offchain,
-			)?;
-			let maybe_proof = Option::<OpaqueKeyOwnershipProof>::decode_all(&mut &raw[..])
-				.map_err(|err| {
-					Error::Client(sp_blockchain::Error::CallResultDecode(
-						"failed to decode legacy GrandpaApi_generate_key_ownership_proof result",
-						err,
-					))
-				})?;
-			match maybe_proof {
-				Some(proof) => proof,
-				None => {
-					debug!(
-						target: LOG_TARGET,
-						"Equivocation offender is not part of the legacy authority set."
-					);
-					return Ok(())
-				},
-			}
-		} else {
-			match self
-				.client
-				.runtime_api()
-				.generate_key_ownership_proof(
-					current_set_latest_hash,
-					authority_set.set_id,
-					equivocation.offender().clone(),
-				)
-				.map_err(Error::RuntimeApi)?
-			{
-				Some(proof) => proof,
-				None => {
-					debug!(
-						target: LOG_TARGET,
-						"Equivocation offender is not part of the authority set."
-					);
-					return Ok(())
-				},
-			}
+			},
 		};
 
 		// submit equivocation report at **best** block
-		if runtime_uses_legacy_api(best_block_hash)? {
-			let Some(legacy_equivocation) = convert_equivocation_to_legacy(&equivocation) else {
-				debug!(
-					target: LOG_TARGET,
-					"Cannot submit non-Ed25519 equivocation proof to legacy best-block runtime."
-				);
-				return Ok(())
-			};
-			let legacy_proof = EquivocationProof::new(authority_set.set_id, legacy_equivocation);
-			let changes = RefCell::new(OverlayedChanges::default());
-			let extensions = RefCell::new(Extensions::new());
-			extensions
-				.borrow_mut()
-				.register(self.offchain_tx_pool_factory.offchain_transaction_pool(best_block_hash));
-			self.client.executor().contextual_call(
+		let equivocation_proof = EquivocationProof::new(authority_set.set_id, equivocation);
+
+		let mut runtime_api = self.client.runtime_api();
+
+		runtime_api.register_extension(
+			self.offchain_tx_pool_factory.offchain_transaction_pool(best_block_hash),
+		);
+
+		runtime_api
+			.submit_report_equivocation_unsigned_extrinsic(
 				best_block_hash,
-				"GrandpaApi_submit_report_equivocation_unsigned_extrinsic",
-				&(legacy_proof, key_owner_proof).encode(),
-				&changes,
-				&None,
-				CallContext::Offchain,
-				&extensions,
-			)?;
-		} else {
-			let equivocation_proof = EquivocationProof::new(authority_set.set_id, equivocation);
-
-			let mut runtime_api = self.client.runtime_api();
-
-			runtime_api.register_extension(
-				self.offchain_tx_pool_factory.offchain_transaction_pool(best_block_hash),
-			);
-
-			runtime_api
-				.submit_report_equivocation_unsigned_extrinsic(
-					best_block_hash,
-					equivocation_proof,
-					key_owner_proof,
-				)
-				.map_err(Error::RuntimeApi)?;
-		}
+				equivocation_proof,
+				key_owner_proof,
+			)
+			.map_err(Error::RuntimeApi)?;
 
 		Ok(())
-	}
-}
-
-fn convert_equivocation_to_legacy<H: Clone, N: Clone, Id: GrandpaAuthorityId>(
-	equivocation: &Equivocation<H, N, Id::GrandpaSignature, Id>,
-) -> Option<Equivocation<H, N, AuthoritySignature, AuthorityId>> {
-	match equivocation {
-		Equivocation::Prevote(eq) => Some(Equivocation::Prevote(finality_grandpa::Equivocation {
-			round_number: eq.round_number,
-			identity: eq.identity.as_legacy_ed25519()?,
-			first: (eq.first.0.clone(), Id::as_legacy_ed25519_sig(&eq.first.1)?),
-			second: (eq.second.0.clone(), Id::as_legacy_ed25519_sig(&eq.second.1)?),
-		})),
-		Equivocation::Precommit(eq) =>
-			Some(Equivocation::Precommit(finality_grandpa::Equivocation {
-				round_number: eq.round_number,
-				identity: eq.identity.as_legacy_ed25519()?,
-				first: (eq.first.0.clone(), Id::as_legacy_ed25519_sig(&eq.first.1)?),
-				second: (eq.second.0.clone(), Id::as_legacy_ed25519_sig(&eq.second.1)?),
-			})),
 	}
 }
 
@@ -1676,7 +1575,7 @@ where
 		notify_justification(justification_sender, || Ok(justification.clone()));
 
 		let persisted_justification = if justification_required {
-			Some((GRANDPA_ENGINE_ID, justification.encode_wire()))
+			Some((GRANDPA_ENGINE_ID, justification.encode()))
 		} else {
 			None
 		};

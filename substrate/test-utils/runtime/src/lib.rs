@@ -774,6 +774,10 @@ impl_runtime_apis! {
 			Vec::new()
 		}
 
+		fn grandpa_authorities_v4() -> sp_consensus_grandpa::AuthorityList {
+			Vec::new()
+		}
+
 		fn current_set_id() -> sp_consensus_grandpa::SetId {
 			0
 		}

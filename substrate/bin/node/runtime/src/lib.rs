@@ -3141,6 +3141,10 @@ pallet_revive::impl_runtime_apis_plus_revive!(
 			Grandpa::grandpa_authorities()
 		}
 
+		fn grandpa_authorities_v4() -> sp_consensus_grandpa::AuthorityList {
+			Grandpa::grandpa_authorities()
+		}
+
 		fn current_set_id() -> sp_consensus_grandpa::SetId {
 			pallet_grandpa::CurrentSetId::<Runtime>::get()
 		}

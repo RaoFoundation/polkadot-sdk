@@ -25,7 +25,7 @@ use std::{
 	sync::Arc,
 };
 
-use sc_client_api::{backend::Backend, utils::is_descendent_of, CallExecutor};
+use sc_client_api::{backend::Backend, utils::is_descendent_of};
 use sc_consensus::{
 	shared_data::{SharedDataLocked, SharedDataLockedUpgradable},
 	BlockCheckParams, BlockImport, BlockImportParams, ImportResult, JustificationImport,
@@ -39,7 +39,6 @@ use sp_consensus_grandpa::{
 	AuthorityId, AuthorityList, ConsensusLog, GrandpaApi, GrandpaAuthorityId, ScheduledChange,
 	SetId, GRANDPA_ENGINE_ID,
 };
-use sp_core::traits::CallContext;
 use sp_runtime::{
 	generic::DigestItem,
 	traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero},
@@ -598,18 +597,11 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
-						let raw = self
-							.inner
-							.executor()
-							.call(
-								hash,
-								"GrandpaApi_grandpa_authorities",
-								&[],
-								CallContext::Offchain,
-							)
-							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-						let authorities = crate::decode_grandpa_authorities::<Id>(&raw)
-							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+						let authorities = crate::call_grandpa_authorities::<Block, Id, _>(
+							self.inner.executor(),
+							hash,
+						)
+						.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
 						let set_id = self.current_set_id(hash)?;
 						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
 						crate::aux_schema::update_authority_set::<Block, _, _, Id>(

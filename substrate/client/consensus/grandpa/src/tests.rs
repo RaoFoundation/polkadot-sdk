@@ -186,6 +186,10 @@ sp_api::mock_impl_runtime_apis! {
 			self.inner.genesis_authorities.clone()
 		}
 
+		fn grandpa_authorities_v4(&self) -> AuthorityList {
+			self.inner.genesis_authorities.clone()
+		}
+
 		fn current_set_id(&self) -> SetId {
 			0
 		}
@@ -2775,8 +2779,12 @@ mod generic_authority_id_tests {
 			},
 		)
 		.unwrap();
-		assert_eq!(just1.encode_wire(), legacy_just1.encode());
-		ClientExt::finalize_block(&*client, hash1, Some((GRANDPA_ENGINE_ID, just1.encode_wire())))
+		assert_eq!(
+			GrandpaJustification::<Block, TestHybridId>::decode_maybe_legacy(&legacy_just1.encode())
+				.unwrap(),
+			just1
+		);
+		ClientExt::finalize_block(&*client, hash1, Some((GRANDPA_ENGINE_ID, just1.encode())))
 			.unwrap();
 
 		// Exercise AuthoritySet ForkTree transition from Ed25519 -> CustomPq.
@@ -2836,7 +2844,7 @@ mod generic_authority_id_tests {
 		)
 		.unwrap();
 		just2.verify(1, &vec![(pq_id.clone(), 1)]).unwrap();
-		ClientExt::finalize_block(&*client, hash2, Some((GRANDPA_ENGINE_ID, just2.encode_wire())))
+		ClientExt::finalize_block(&*client, hash2, Some((GRANDPA_ENGINE_ID, just2.encode())))
 			.unwrap();
 		client
 			.lock_import_and_run(|import_op| {
@@ -2846,7 +2854,7 @@ mod generic_authority_id_tests {
 			})
 			.unwrap();
 
-		// 5. Verify GossipMessage wire encoding/decoding for both Ed25519 (legacy wire) and CustomPq.
+		// 5. Verify GossipMessage wire encoding/decoding and bounded decoding caps.
 		let pq_vote_msg = GossipMessage::<Block, TestHybridId>::Vote(VoteMessage {
 			round: communication::Round(1),
 			set_id: communication::SetId(1),
@@ -2856,9 +2864,19 @@ mod generic_authority_id_tests {
 				id: pq_id.clone(),
 			},
 		});
-		let pq_wire = pq_vote_msg.encode_wire();
-		let decoded_pq_vote = GossipMessage::<Block, TestHybridId>::decode_maybe_legacy(&pq_wire).unwrap();
+		let pq_wire = pq_vote_msg.encode();
+		let decoded_pq_vote =
+			GossipMessage::<Block, TestHybridId>::decode_maybe_legacy(&pq_wire).unwrap();
 		assert!(matches!(decoded_pq_vote, GossipMessage::Vote(v) if v.message.id == pq_id));
+
+		// Oversized compact vote-vector count in a Commit/CatchUp must be rejected before allocation.
+		let mut bogus_commit = vec![1u8]; // GossipMessage::Commit discriminant
+		0u64.encode_to(&mut bogus_commit); // round
+		0u64.encode_to(&mut bogus_commit); // set_id
+		hash2.encode_to(&mut bogus_commit); // target_hash
+		2u64.encode_to(&mut bogus_commit); // target_number
+		codec::Compact(2000u32).encode_to(&mut bogus_commit); // > MAX_GOSSIP_VOTES
+		assert!(GossipMessage::<Block, TestHybridId>::decode_maybe_legacy(&bogus_commit).is_err());
 
 		// 6. Verify WarpSyncProof across Ed25519 (set 0) -> CustomPq (set 1) via NetworkProvider::verify_encoded!
 		let provider = NetworkProvider::<Block, _, TestHybridId>::new(
@@ -2871,6 +2889,10 @@ mod generic_authority_id_tests {
 		assert!(provider.current_authorities().is_empty());
 		let encoded_proof = provider.generate(genesis_hash).unwrap();
 		assert!(provider.verify(&encoded_proof, 0, vec![]).is_err());
+		// Failed legacy `verify` with Ed25519 initial set transitioning to CustomPq must NOT mutate
+		// warp_sync_authority_set cache before failing!
+		assert!(provider.verify(&encoded_proof, 0, vec![(alice_legacy.clone(), 1u64)]).is_err());
+		assert!(migrated.authority_set.warp_sync_authority_set(&hash2).is_none());
 
 		let genesis_auths_encoded = vec![(alice_hybrid.clone(), 1u64)].encode();
 		let res = provider.verify_encoded(&encoded_proof, 0, genesis_auths_encoded).unwrap();
@@ -2895,9 +2917,5 @@ mod generic_authority_id_tests {
 		legacy_with_trailing.push(0xBB);
 		assert!(crate::decode_grandpa_authorities::<TestHybridId>(&legacy_with_trailing).is_err());
 		assert!(crate::decode_grandpa_authorities::<AuthorityId>(&legacy_with_trailing).is_err());
-
-		// 8. Verify custom Id notification size limit accommodates large PQ catch-up messages (> 1 MiB).
-		assert!(TestHybridId::MAX_NOTIFICATION_SIZE >= 4 * 1024 * 1024);
-		assert_eq!(AuthorityId::MAX_NOTIFICATION_SIZE, 1024 * 1024);
 	}
 }

@@ -328,6 +328,10 @@ sp_api::impl_runtime_apis! {
 			unimplemented!()
 		}
 
+		fn grandpa_authorities_v4() -> Vec<(GrandpaId, u64)> {
+			unimplemented!()
+		}
+
 		fn current_set_id() -> sp_consensus_grandpa::SetId {
 			unimplemented!()
 		}

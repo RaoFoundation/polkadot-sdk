@@ -546,20 +546,20 @@ where
 			.ok_or_else(|| "Empty proof".to_string())?;
 		let (next_set_id, next_authorities) =
 			proof.verify(set_id, authorities, &self.hard_forks).map_err(Box::new)?;
-		if proof.is_finished && self.hard_forks.authority_set_checkpoints().is_some() {
-			self.authority_set.set_warp_sync_authority_set(
-				last_header.hash(),
-				next_set_id,
-				next_authorities.clone(),
-			);
-		}
 		let legacy_next = next_authorities
-			.into_iter()
-			.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, w)))
+			.iter()
+			.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
 			.collect::<Option<AuthorityList>>()
 			.ok_or_else(|| {
 				"Next authority set contains non-Ed25519 keys; use verify_encoded".to_string()
 			})?;
+		if proof.is_finished && self.hard_forks.authority_set_checkpoints().is_some() {
+			self.authority_set.set_warp_sync_authority_set(
+				last_header.hash(),
+				next_set_id,
+				next_authorities,
+			);
+		}
 		if proof.is_finished {
 			Ok(VerificationResult::<Block>::Complete(next_set_id, legacy_next, last_header))
 		} else {

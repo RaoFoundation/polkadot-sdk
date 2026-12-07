@@ -295,7 +295,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> NetworkBri
 						set_id: SetId(set_id),
 					});
 
-					gossip_engine.lock().register_gossip_message(topic, message.encode_wire());
+					gossip_engine.lock().register_gossip_message(topic, message.encode());
 				}
 
 				trace!(
@@ -519,7 +519,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> Future
 		loop {
 			match self.neighbor_packet_worker.lock().poll_next_unpin(cx) {
 				Poll::Ready(Some((to, packet))) => {
-					self.gossip_engine.lock().send_message(to, packet.encode_wire());
+					self.gossip_engine.lock().send_message(to, packet.encode());
 				},
 				Poll::Ready(None) =>
 					return Poll::Ready(Err(Error::Network(
@@ -867,7 +867,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
 			let signed = match cached_signed {
 				Some(existing) => existing,
 				None => {
-					let newly_signed = sp_consensus_grandpa::sign_message_generic(
+					let newly_signed = sp_consensus_grandpa::sign_message(
 						keystore.keystore(),
 						msg,
 						keystore.local_id().clone(),
@@ -918,7 +918,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
 
 			// propagate the message to peers
 			let topic = round_topic::<Block>(self.round, self.set_id);
-			self.network.lock().gossip_message(topic, message.encode_wire(), false);
+			self.network.lock().gossip_message(topic, message.encode(), false);
 
 			// forward the message to the inner sender.
 			return self.sender.start_send(signed).map_err(|e| {
@@ -979,7 +979,7 @@ fn check_compact_commit<Block: BlockT, Id: GrandpaAuthorityId>(
 		use crate::communication::gossip::Misbehavior;
 		use finality_grandpa::Message as GrandpaMessage;
 
-		if !sp_consensus_grandpa::check_message_signature_with_buffer_generic(
+		if !sp_consensus_grandpa::check_message_signature_with_buffer(
 			&GrandpaMessage::Precommit(precommit.clone()),
 			id,
 			sig,
@@ -1073,7 +1073,7 @@ fn check_catch_up<Block: BlockT, Id: GrandpaAuthorityId>(
 		for (msg, id, sig) in messages {
 			signatures_checked += 1;
 
-			if !sp_consensus_grandpa::check_message_signature_with_buffer_generic(
+			if !sp_consensus_grandpa::check_message_signature_with_buffer(
 				&msg, id, sig, round, set_id, buf,
 			) {
 				debug!(target: LOG_TARGET, "Bad catch up message signature {}", id.display_id());
@@ -1216,7 +1216,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId>
 			commit.target_number,
 			|to, neighbor| self.neighbor_sender.send(to, neighbor),
 		);
-		self.network.lock().gossip_message(topic, message.encode_wire(), false);
+		self.network.lock().gossip_message(topic, message.encode(), false);
 
 		Ok(())
 	}

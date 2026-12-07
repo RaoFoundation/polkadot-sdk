@@ -575,44 +575,8 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Deposit one of this module's logs.
-	///
-	/// When `T::AuthorityId` is a custom tagged type and every authority in a scheduled or forced
-	/// change converts losslessly to a legacy untagged Ed25519 key, emit the legacy untagged
-	/// `ConsensusLog` encoding so pre-upgrade peers seamlessly track routine Ed25519 rotations
-	/// before any non-Ed25519 authority activates. Upgraded peers decode both formats.
 	fn deposit_log(log: ConsensusLog<BlockNumberFor<T>, T::AuthorityId>) {
-		let encoded = if !T::AuthorityId::IS_LEGACY_ED25519 {
-			match &log {
-				ConsensusLog::ScheduledChange(change) => change
-					.next_authorities
-					.iter()
-					.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
-					.collect::<Option<AuthorityList<AuthorityId>>>()
-					.map(|next_authorities| {
-						ConsensusLog::<BlockNumberFor<T>, AuthorityId>::ScheduledChange(
-							ScheduledChange { next_authorities, delay: change.delay },
-						)
-						.encode()
-					}),
-				ConsensusLog::ForcedChange(median, change) => change
-					.next_authorities
-					.iter()
-					.map(|(id, w)| id.as_legacy_ed25519().map(|id| (id, *w)))
-					.collect::<Option<AuthorityList<AuthorityId>>>()
-					.map(|next_authorities| {
-						ConsensusLog::<BlockNumberFor<T>, AuthorityId>::ForcedChange(
-							*median,
-							ScheduledChange { next_authorities, delay: change.delay },
-						)
-						.encode()
-					}),
-				_ => None,
-			}
-			.unwrap_or_else(|| log.encode())
-		} else {
-			log.encode()
-		};
-		let log = DigestItem::Consensus(GRANDPA_ENGINE_ID, encoded);
+		let log = DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode());
 		frame_system::Pallet::<T>::deposit_log(log);
 	}
 

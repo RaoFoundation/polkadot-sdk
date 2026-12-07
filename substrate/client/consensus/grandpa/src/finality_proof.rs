@@ -218,7 +218,7 @@ where
 	let (justification, just_block) = match authority_set_changes.get_set_id(block) {
 		AuthoritySetChangeId::Latest => {
 			if let Some(justification) = best_justification_generic::<B, Block, Id>(backend)?
-				.map(|j: GrandpaJustification<Block, Id>| (j.encode_wire(), j.target().0))
+				.map(|j: GrandpaJustification<Block, Id>| (j.encode(), j.target().0))
 			{
 				justification
 			} else {
