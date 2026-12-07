@@ -77,12 +77,11 @@ pub type AuthorityId = PqAuthorityId;
 
 /// Signature for a GRANDPA authority.
 ///
-/// Legacy signatures retain their exact raw 64-byte SCALE representation. SLH-DSA
-/// signatures use the three-byte prefix `ff ff 01` followed by all 7,856 original
-/// signature bytes (7,859 bytes total). The fixed lengths make the representations
-/// disjoint without changing `AuthorityId` or the authority list encoding. No
-/// marker is embedded in the signature itself: every SLH-DSA signature roundtrips
-/// and verifies byte-for-byte.
+/// Legacy Ed25519 signatures retain their exact raw 64-byte SCALE representation
+/// except when starting with `[0xff, 0xff]`, in which case canonical SCALE escapes
+/// them as `[0xff, 0xff, 0x00] || raw64` (67 bytes) so decoding never depends on
+/// stream remaining length inside composite structures. PQ signatures use
+/// `[0xff, 0xff, scheme_id]` (`1..=4`) followed by the fixed-length raw signature.
 #[derive(Clone, PartialEq, Eq, RuntimeDebug, TypeInfo)]
 #[scale_info(skip_type_params(app))]
 pub enum AuthoritySignature {
@@ -114,7 +113,10 @@ impl From<slh_dsa::Signature> for AuthoritySignature {
 impl Encode for AuthoritySignature {
 	fn size_hint(&self) -> usize {
 		match self {
-			Self::Legacy(_) => 64,
+			Self::Legacy(signature) => {
+				let raw: &[u8] = signature.as_ref();
+				64 + usize::from(raw.starts_with(&[0xff, 0xff])) * 3
+			},
 			Self::Slh(_) => 3 + slh_dsa::Signature::LEN,
 			Self::Ml(signature) => 3 + signature.signature.len(),
 		}
@@ -122,7 +124,13 @@ impl Encode for AuthoritySignature {
 
 	fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
 		match self {
-			Self::Legacy(signature) => dest.write(signature.as_ref()),
+			Self::Legacy(signature) => {
+				let raw: &[u8] = signature.as_ref();
+				if raw.starts_with(&[0xff, 0xff]) {
+					dest.write(&[0xff, 0xff, 0x00]);
+				}
+				dest.write(raw);
+			},
 			Self::Slh(signature) => {
 				dest.write(&[0xff, 0xff, 0x01]);
 				dest.write(signature.as_ref());
@@ -139,11 +147,19 @@ impl Decode for AuthoritySignature {
 	fn decode<I: Input>(input: &mut I) -> Result<Self, codec::Error> {
 		let mut prefix = [0u8; 3];
 		input.read(&mut prefix)?;
-		// Legacy signatures remain arbitrary 64-byte values. Only a remaining
-		// length matching a complete PQ signature activates the PQ marker.
-		let is_legacy =
-			input.remaining_len()?.is_some_and(|remaining| remaining + prefix.len() == 64);
-		if prefix[0..2] == [0xff, 0xff] && !is_legacy {
+		if prefix[0..2] == [0xff, 0xff] {
+			if prefix[2] == 0x00 {
+				let mut legacy = [0u8; 64];
+				input.read(&mut legacy)?;
+				if !legacy.starts_with(&[0xff, 0xff]) {
+					return Err("non-canonical escaped legacy GRANDPA signature".into());
+				}
+				return Ok(Self::Legacy(
+					app::Signature::try_from(legacy.as_slice()).map_err(|_| {
+						codec::Error::from("invalid legacy GRANDPA signature length")
+					})?,
+				));
+			}
 			let scheme = match prefix[2] {
 				1 => ConsensusSchemeId::SlhDsaShake128s,
 				2 => ConsensusSchemeId::MlDsa44,
@@ -711,13 +727,16 @@ where
 	N: Encode,
 {
 	let encoded = localized_payload(round, set_id, &message);
-	let scheme = public.scheme().filter(|_| slh_grandpa_enabled(set_id, activation));
-	let crypto_id = scheme.map_or(sp_core::ed25519::CRYPTO_ID, |scheme| match scheme {
-		ConsensusSchemeId::SlhDsaShake128s => slh_dsa::CRYPTO_ID,
-		_ => subtensor_pq_consensus::PQ_CRYPTO_ID,
-	});
+	let pq_enabled = slh_grandpa_enabled(set_id, activation);
+	let (crypto_id, scheme) = match (&public, pq_enabled) {
+		(PqAuthorityId::Legacy(_), false) => (sp_core::ed25519::CRYPTO_ID, None),
+		(PqAuthorityId::Pq { scheme, .. }, true) =>
+			(subtensor_pq_consensus::PQ_CRYPTO_ID, Some(*scheme)),
+		_ => return None,
+	};
+	let keystore_public = public.keystore_public_bytes();
 	let bytes = keystore
-		.sign_with(KEY_TYPE, crypto_id, &public.to_raw_vec(), &encoded[..])
+		.sign_with(KEY_TYPE, crypto_id, keystore_public.as_ref(), &encoded[..])
 		.ok()
 		.flatten()?;
 	let signature = match scheme {
@@ -738,13 +757,261 @@ mod pq_signature_tests {
 	use sp_application_crypto::ByteArray;
 
 	#[test]
-	fn legacy_signature_encoding_is_exactly_raw_signature() {
-		for raw in [[0x5a; 64], [0xff; 64]] {
-			let signature =
-				AuthoritySignature::Legacy(app::Signature::try_from(raw.as_slice()).unwrap());
-			assert_eq!(signature.encode(), raw);
-			assert_eq!(AuthoritySignature::decode(&mut raw.as_slice()).unwrap(), signature);
+	fn legacy_signature_encoding_escapes_reserved_prefix_in_composite_streams() {
+		let plain = [0x5a; 64];
+		let sig_plain =
+			AuthoritySignature::Legacy(app::Signature::try_from(plain.as_slice()).unwrap());
+		assert_eq!(sig_plain.encode(), plain);
+		assert_eq!(AuthoritySignature::decode(&mut plain.as_slice()).unwrap(), sig_plain);
+
+		for raw in [
+			[0xff; 64],
+			{
+				let mut b = [0x11; 64];
+				b[0] = 0xff;
+				b[1] = 0xff;
+				b[2] = 0x01;
+				b
+			},
+			{
+				let mut b = [0x22; 64];
+				b[0] = 0xff;
+				b[1] = 0xff;
+				b[2] = 0x99;
+				b
+			},
+		] {
+			let sig = AuthoritySignature::Legacy(app::Signature::try_from(raw.as_slice()).unwrap());
+			let encoded = sig.encode();
+			assert_eq!(encoded.len(), 67);
+			assert_eq!(&encoded[..3], &[0xff, 0xff, 0x00]);
+			assert_eq!(&encoded[3..], &raw);
+			// Must roundtrip inside a composite stream where remaining_len > 64 (#12).
+			let composite = (sig.clone(), PqAuthorityId::Legacy([0x82; 32]));
+			let composite_encoded = composite.encode();
+			let decoded =
+				<(AuthoritySignature, PqAuthorityId)>::decode(&mut composite_encoded.as_slice())
+					.unwrap();
+			assert_eq!(decoded, composite);
 		}
+
+		// Non-canonical escape of a non-[0xff, 0xff] legacy signature must be rejected.
+		let mut non_canonical = alloc::vec![0xff, 0xff, 0x00];
+		non_canonical.extend_from_slice(&[0x5a; 64]);
+		assert!(AuthoritySignature::decode(&mut non_canonical.as_slice()).is_err());
+	}
+
+	#[cfg(feature = "std")]
+	#[test]
+	fn sign_message_uses_raw_ed25519_for_escaped_legacy_and_unified_pq_crypto_id() {
+		use sp_keystore::{testing::MemoryKeystore, Keystore};
+		use std::sync::Arc;
+
+		// Colliding legacy key (0x82 lead byte) must sign via raw 32-byte Ed25519 lookup (#6).
+		let ks = Arc::new(MemoryKeystore::new());
+		let mut colliding = None;
+		for i in 0u32..4096 {
+			let suri = format!("//CollidingGrandpa{i}");
+			let pk = ks.ed25519_generate_new(KEY_TYPE, Some(&suri)).unwrap();
+			if (0x80..=0x84).contains(&pk.0[0]) {
+				colliding = Some(pk);
+				break;
+			}
+		}
+		let pk = colliding.expect("found colliding ed25519 key");
+		let authority = PqAuthorityId::Legacy(pk.0);
+		let msg = finality_grandpa::Message::Prevote(finality_grandpa::Prevote::new(
+			sp_core::H256::repeat_byte(3),
+			7u32,
+		));
+		let signed = sign_message_with_activation(
+			ks.clone() as KeystorePtr,
+			msg.clone(),
+			authority.clone(),
+			1,
+			0,
+			None,
+		)
+		.expect("colliding legacy key must sign");
+		assert!(verify_signature(
+			&localized_payload(1, 0, &msg),
+			&authority,
+			&signed.signature,
+			0,
+			None,
+		));
+		// Legacy key must be rejected when PQ is active for the set.
+		assert!(sign_message_with_activation(
+			ks.clone() as KeystorePtr,
+			msg.clone(),
+			authority,
+			1,
+			5,
+			Some(5),
+		)
+		.is_none());
+
+		// PQ SLH key must sign with PQ_CRYPTO_ID when active and reject when inactive (#8).
+		let seed = subtensor_pq_consensus::derive_seed(&[9; 32]);
+		let slh_pk = PqAuthorityId::new(
+			ConsensusSchemeId::SlhDsaShake128s,
+			SlhDsaShake128s::public_from_seed(&seed).unwrap(),
+		)
+		.unwrap();
+		struct SlhKs {
+			seed: [u8; 48],
+			public: PqAuthorityId,
+			inner: MemoryKeystore,
+		}
+		impl Keystore for SlhKs {
+			fn sign_with(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				crypto_id: sp_core::crypto::CryptoTypeId,
+				public: &[u8],
+				msg: &[u8],
+			) -> Result<Option<Vec<u8>>, sp_keystore::Error> {
+				if id == KEY_TYPE &&
+					crypto_id == subtensor_pq_consensus::PQ_CRYPTO_ID &&
+					public == self.public.to_raw_vec()
+				{
+					return Ok(SlhDsaShake128s::sign(&self.seed, msg, GRANDPA_CONTEXT, None));
+				}
+				Ok(None)
+			}
+			fn sr25519_public_keys(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+			) -> Vec<sp_core::sr25519::Public> {
+				self.inner.sr25519_public_keys(id)
+			}
+			fn sr25519_generate_new(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				seed: Option<&str>,
+			) -> Result<sp_core::sr25519::Public, sp_keystore::Error> {
+				self.inner.sr25519_generate_new(id, seed)
+			}
+			fn sr25519_sign(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::sr25519::Public,
+				msg: &[u8],
+			) -> Result<Option<sp_core::sr25519::Signature>, sp_keystore::Error> {
+				self.inner.sr25519_sign(id, public, msg)
+			}
+			fn sr25519_vrf_sign(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::sr25519::Public,
+				data: &sp_core::sr25519::vrf::VrfSignData,
+			) -> Result<Option<sp_core::sr25519::vrf::VrfSignature>, sp_keystore::Error>
+			{
+				self.inner.sr25519_vrf_sign(id, public, data)
+			}
+			fn sr25519_vrf_pre_output(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::sr25519::Public,
+				input: &sp_core::sr25519::vrf::VrfInput,
+			) -> Result<Option<sp_core::sr25519::vrf::VrfPreOutput>, sp_keystore::Error>
+			{
+				self.inner.sr25519_vrf_pre_output(id, public, input)
+			}
+			fn ed25519_public_keys(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+			) -> Vec<sp_core::ed25519::Public> {
+				self.inner.ed25519_public_keys(id)
+			}
+			fn ed25519_generate_new(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				seed: Option<&str>,
+			) -> Result<sp_core::ed25519::Public, sp_keystore::Error> {
+				self.inner.ed25519_generate_new(id, seed)
+			}
+			fn ed25519_sign(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::ed25519::Public,
+				msg: &[u8],
+			) -> Result<Option<sp_core::ed25519::Signature>, sp_keystore::Error> {
+				self.inner.ed25519_sign(id, public, msg)
+			}
+			fn ecdsa_public_keys(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+			) -> Vec<sp_core::ecdsa::Public> {
+				self.inner.ecdsa_public_keys(id)
+			}
+			fn ecdsa_generate_new(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				seed: Option<&str>,
+			) -> Result<sp_core::ecdsa::Public, sp_keystore::Error> {
+				self.inner.ecdsa_generate_new(id, seed)
+			}
+			fn ecdsa_sign(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::ecdsa::Public,
+				msg: &[u8],
+			) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+				self.inner.ecdsa_sign(id, public, msg)
+			}
+			fn ecdsa_sign_prehashed(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				public: &sp_core::ecdsa::Public,
+				msg: &[u8; 32],
+			) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+				self.inner.ecdsa_sign_prehashed(id, public, msg)
+			}
+			fn insert(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+				suri: &str,
+				public: &[u8],
+			) -> Result<(), ()> {
+				self.inner.insert(id, suri, public)
+			}
+			fn keys(
+				&self,
+				id: sp_core::crypto::KeyTypeId,
+			) -> Result<Vec<Vec<u8>>, sp_keystore::Error> {
+				self.inner.keys(id)
+			}
+			fn has_keys(&self, public_keys: &[(Vec<u8>, sp_core::crypto::KeyTypeId)]) -> bool {
+				self.inner.has_keys(public_keys)
+			}
+		}
+		let slh_ks = Arc::new(SlhKs { seed, public: slh_pk.clone(), inner: MemoryKeystore::new() });
+		assert!(sign_message_with_activation(
+			slh_ks.clone() as KeystorePtr,
+			msg.clone(),
+			slh_pk.clone(),
+			1,
+			4,
+			Some(5),
+		)
+		.is_none());
+		let signed_slh = sign_message_with_activation(
+			slh_ks as KeystorePtr,
+			msg.clone(),
+			slh_pk.clone(),
+			1,
+			5,
+			Some(5),
+		)
+		.expect("SLH key must sign when PQ active");
+		assert!(verify_signature(
+			&localized_payload(1, 5, &msg),
+			&slh_pk,
+			&signed_slh.signature,
+			5,
+			Some(5),
+		));
 	}
 
 	#[test]

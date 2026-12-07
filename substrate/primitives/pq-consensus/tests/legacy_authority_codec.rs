@@ -39,10 +39,15 @@ fn mixed_legacy_and_pq_roundtrip() {
 }
 
 #[test]
-fn noncolliding_encoding_is_unchanged() {
-	let keys = vec![key(0x00), key(0x85), key(0xff)];
-	let raw = [0x00; 32].into_iter().chain([0x85; 32]).chain([0xff; 32]).collect::<Vec<_>>();
-	assert_eq!(keys.encode(), [vec![12], raw].concat());
+fn standard_enum_scale_matches_derived_metadata() {
+	let keys = vec![key(0x00), key(0x80), key(0x85), key(0xff)];
+	let mut expected = vec![16u8]; // Compact(4)
+	for byte in [0x00u8, 0x80, 0x85, 0xff] {
+		expected.push(0x00); // PqAuthorityId::Legacy variant index
+		expected.extend([byte; 32]);
+	}
+	assert_eq!(keys.encode(), expected);
+	assert_eq!(Vec::<PqAuthorityId>::decode_all(&mut &expected[..]).unwrap(), keys);
 }
 
 #[test]
@@ -50,7 +55,8 @@ fn finney_genesis_key_roundtrips_in_list() {
 	let raw =
 		hex::decode("57f8dc2f5ab09467896f47300f0424385e0621c4869aa60c02be9adcc98a0d1d").unwrap();
 	let key = PqAuthorityId::from_raw_vec(&raw).unwrap();
-	assert_eq!(key.encode(), raw);
+	assert_eq!(key.encode(), [vec![0u8], raw.clone()].concat());
+	assert_eq!(key.keystore_public_bytes().as_ref(), raw.as_slice());
 	let keys = vec![key.clone(), self::key(1)];
 	assert_eq!(Vec::<PqAuthorityId>::decode_all(&mut &keys.encode()[..]).unwrap(), keys);
 }

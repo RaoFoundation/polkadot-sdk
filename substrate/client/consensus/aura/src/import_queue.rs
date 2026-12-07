@@ -199,10 +199,13 @@ where
 
 		let hash = block.header.hash();
 		let parent_hash = *block.header.parent_hash();
+		let slot = crate::find_pre_digest::<B, <P as AuraConsensusPair>::Signature>(&block.header)
+			.map_err(|e| e.to_string())?;
 		let authorities = authorities(
 			self.client.as_ref(),
 			parent_hash,
 			*block.header.number(),
+			slot,
 			&self.compatibility_mode,
 		)
 		.map_err(|e| format!("Could not fetch authorities at {:?}: {}", parent_hash, e))?;
@@ -223,13 +226,12 @@ where
 		// we add one to allow for some small drift.
 		// FIXME #1019 in the future, alter this queue to allow deferring of
 		// headers
-		let slot = crate::find_pre_digest::<B, <P as AuraConsensusPair>::Signature>(&block.header)
-			.map_err(|e| e.to_string())?;
 		let from_slot =
 			aura_scheme_at(self.client.as_ref(), parent_hash, slot).map_err(|e| e.to_string())?;
-		let public = authorities.get((*slot % authorities.len() as u64) as usize);
-		let scheme =
-			public.map_or(crate::AuraScheme::Legacy, |public| P::scheme(public, from_slot, slot));
+		let public = crate::standalone::slot_author::<P>(slot, &authorities)
+			.ok_or_else(|| Error::<B>::SlotAuthorNotFound.to_string())?;
+		let scheme = P::scheme(public, from_slot, slot)
+			.ok_or_else(|| Error::<B>::BadSignature(hash).to_string())?;
 		let checked_header = check_header::<C, B, P>(
 			&self.client,
 			slot_now + 1,

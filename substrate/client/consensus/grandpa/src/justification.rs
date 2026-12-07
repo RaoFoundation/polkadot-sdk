@@ -50,10 +50,7 @@ pub struct GrandpaJustification<Block: BlockT> {
 }
 
 impl<Block: BlockT> GrandpaJustification<Block> {
-	pub(crate) fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
-		if let Ok(justification) = Self::decode_all(&mut &bytes[..]) {
-			return Ok(justification);
-		}
+	pub(crate) fn decode_legacy_from<I: codec::Input>(input: &mut I) -> Result<Self, codec::Error> {
 		#[derive(Decode)]
 		struct LegacySignedPrecommit<Header: HeaderT> {
 			precommit: crate::Precommit<Header>,
@@ -72,7 +69,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 			commit: LegacyCommit<Header>,
 			votes_ancestries: Vec<Header>,
 		}
-		let legacy = LegacyJustification::<Block::Header>::decode_all(&mut &bytes[..])?;
+		let legacy = LegacyJustification::<Block::Header>::decode(input)?;
 		Ok(Self {
 			justification: sp_consensus_grandpa::GrandpaJustification {
 				round: legacy.round,
@@ -95,6 +92,71 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 			},
 			_block: PhantomData,
 		})
+	}
+
+	/// Decode a GRANDPA justification in either canonical post-upgrade SCALE format or the
+	/// pre-upgrade raw-32-byte legacy format.
+	pub fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		if let Ok(justification) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(justification);
+		}
+		let mut input = bytes;
+		let justification = Self::decode_legacy_from(&mut input)?;
+		if !input.is_empty() {
+			return Err("trailing bytes after legacy GRANDPA justification".into());
+		}
+		Ok(justification)
+	}
+
+	/// Encode for aux DB persistence, preserving raw 32-byte legacy IDs and 64-byte
+	/// legacy signatures while pre-PQ so older binaries can still read the database.
+	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+		#[derive(Encode)]
+		struct LegacySignedPrecommit<'a, Header: HeaderT> {
+			precommit: &'a crate::Precommit<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Encode)]
+		struct LegacyCommit<'a, Header: HeaderT> {
+			target_hash: &'a Header::Hash,
+			target_number: &'a Header::Number,
+			precommits: Vec<LegacySignedPrecommit<'a, Header>>,
+		}
+		#[derive(Encode)]
+		struct LegacyJustification<'a, Header: HeaderT> {
+			round: u64,
+			commit: LegacyCommit<'a, Header>,
+			votes_ancestries: &'a Vec<Header>,
+		}
+
+		let mut precommits = Vec::with_capacity(self.justification.commit.precommits.len());
+		for signed in &self.justification.commit.precommits {
+			let (Some(id), sp_consensus_grandpa::AuthoritySignature::Legacy(sig)) =
+				(signed.id.legacy_bytes(), &signed.signature)
+			else {
+				return self.encode();
+			};
+			let Ok(sig_bytes) = <[u8; 64]>::try_from(AsRef::<[u8]>::as_ref(sig)) else {
+				return self.encode();
+			};
+			precommits.push(LegacySignedPrecommit {
+				precommit: &signed.precommit,
+				signature: sig_bytes,
+				id: *id,
+			});
+		}
+
+		LegacyJustification {
+			round: self.justification.round,
+			commit: LegacyCommit {
+				target_hash: &self.justification.commit.target_hash,
+				target_number: &self.justification.commit.target_number,
+				precommits,
+			},
+			votes_ancestries: &self.justification.votes_ancestries,
+		}
+		.encode()
 	}
 }
 

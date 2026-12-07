@@ -348,7 +348,7 @@ pub(super) enum GossipMessage<Block: BlockT> {
 }
 
 impl<Block: BlockT> GossipMessage<Block> {
-	/// Decode legacy global gossip without interpreting raw IDs as PQ scheme tags.
+	/// Decode legacy gossip (Vote, Commit, CatchUp) without interpreting raw IDs as PQ tags.
 	/// Current encoding and all other variants always use the normal decoder.
 	pub(super) fn decode_with_legacy(
 		bytes: &[u8],
@@ -360,12 +360,12 @@ impl<Block: BlockT> GossipMessage<Block> {
 		let mut input = bytes;
 		let variant = u8::decode(&mut input)?;
 		let (round, set_id) = match variant {
-			1 => {
+			0 | 1 => {
 				let round = Round::decode(&mut input)?;
 				(round, SetId::decode(&mut input)?)
 			},
 			4 => (Round(0), SetId::decode(&mut input)?),
-			_ => return Err("not a legacy Commit or CatchUp gossip message".into()),
+			_ => return Err("not a legacy Vote, Commit, or CatchUp gossip message".into()),
 		};
 
 		let PqGrandpaActivation::Legacy(activation) = pq_grandpa_from_set_id else {
@@ -404,6 +404,20 @@ impl<Block: BlockT> GossipMessage<Block> {
 		}
 
 		let message = match variant {
+			0 => {
+				let message = crate::Message::<Block::Header>::decode(&mut input)?;
+				let signature = <[u8; 64]>::decode(&mut input)?;
+				let id = <[u8; 32]>::decode(&mut input)?;
+				GossipMessage::Vote(VoteMessage {
+					round,
+					set_id,
+					message: SignedMessage::<Block::Header> {
+						message,
+						signature: sp_core::ed25519::Signature::from_raw(signature).into(),
+						id: AuthorityId::Legacy(id),
+					},
+				})
+			},
 			1 => {
 				let commit = LegacyCommit::<Block::Header>::decode(&mut input)?;
 				GossipMessage::Commit(FullCommitMessage {
@@ -465,13 +479,14 @@ impl<Block: BlockT> GossipMessage<Block> {
 		Ok(message)
 	}
 
-	/// Encode pre-PQ global messages exactly as pre-PQ nodes expect them.
+	/// Encode pre-PQ gossip messages (Vote, Commit, CatchUp) exactly as pre-PQ nodes expect them.
 	/// PQ sets always use the current authority representation.
 	pub(super) fn encode_with_legacy(
 		&self,
 		pq_grandpa_from_set_id: PqGrandpaActivation,
 	) -> Result<Vec<u8>, codec::Error> {
 		let set_id = match self {
+			Self::Vote(vote) => vote.set_id,
 			Self::Commit(commit) => commit.set_id,
 			Self::CatchUp(catch_up) => catch_up.set_id,
 			_ => return Ok(self.encode()),
@@ -504,6 +519,14 @@ impl<Block: BlockT> GossipMessage<Block> {
 
 		let mut raw = Vec::new();
 		match self {
+			Self::Vote(vote) => {
+				0u8.encode_to(&mut raw);
+				vote.round.encode_to(&mut raw);
+				vote.set_id.encode_to(&mut raw);
+				vote.message.message.encode_to(&mut raw);
+				legacy_signature(&vote.message.signature)?.encode_to(&mut raw);
+				legacy_id(&vote.message.id)?.encode_to(&mut raw);
+			},
 			Self::Commit(commit) => {
 				1u8.encode_to(&mut raw);
 				commit.round.encode_to(&mut raw);

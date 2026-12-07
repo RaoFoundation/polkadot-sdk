@@ -122,10 +122,13 @@ where
 
 		runtime_api.register_extension(KeystoreExt::from(self.keystore.clone()));
 
-		runtime_api
+		let keys = runtime_api
 			.generate_session_keys(best_block_hash, None)
-			.map(Into::into)
-			.map_err(|api_err| Error::Client(Box::new(api_err)).into())
+			.map_err(|api_err| Error::Client(Box::new(api_err)))?;
+		if keys.is_empty() {
+			return Err(Error::InvalidSessionKeys.into());
+		}
+		Ok(keys.into())
 	}
 
 	fn has_session_keys(&self, ext: &Extensions, session_keys: Bytes) -> Result<bool> {
@@ -138,6 +141,9 @@ where
 			.decode_session_keys(best_block_hash, session_keys.to_vec())
 			.map_err(|e| Error::Client(Box::new(e)))?
 			.ok_or(Error::InvalidSessionKeys)?;
+		if keys.is_empty() {
+			return Err(Error::InvalidSessionKeys.into());
+		}
 
 		Ok(self.keystore.has_keys(&keys))
 	}

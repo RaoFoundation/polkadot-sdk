@@ -35,7 +35,7 @@ use crate::{
 		AuthoritySet, AuthoritySetChanges, DelayKind, PendingChange, SharedAuthoritySet,
 	},
 	environment::{
-		CompletedRound, CompletedRounds, CurrentRounds, HasVoted, SharedVoterSetState, Vote,
+		CompletedRound, CompletedRounds, CurrentRounds, HasVoted, SharedVoterSetState,
 		VoterSetState,
 	},
 	GrandpaJustification, NewAuthoritySet, LOG_TARGET,
@@ -142,6 +142,101 @@ struct V2AuthoritySet<H, N> {
 	pending_forced_changes: Vec<PendingChange<H, N>>,
 }
 
+impl<H: Decode, N: Decode> V0AuthoritySet<H, N> {
+	fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		if let Ok(set) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(set);
+		}
+		#[derive(Decode)]
+		struct LegacyV0PendingChange<H, N> {
+			next_authorities: Vec<([u8; 32], u64)>,
+			delay: N,
+			canon_height: N,
+			canon_hash: H,
+		}
+		#[derive(Decode)]
+		struct LegacyV0AuthoritySet<H, N> {
+			current_authorities: Vec<([u8; 32], u64)>,
+			set_id: SetId,
+			pending_changes: Vec<LegacyV0PendingChange<H, N>>,
+		}
+		let legacy = LegacyV0AuthoritySet::<H, N>::decode_all(&mut &bytes[..])?;
+		Ok(Self {
+			current_authorities: legacy
+				.current_authorities
+				.into_iter()
+				.map(|(id, w)| (sp_consensus_grandpa::AuthorityId::Legacy(id), w))
+				.collect(),
+			set_id: legacy.set_id,
+			pending_changes: legacy
+				.pending_changes
+				.into_iter()
+				.map(|c| V0PendingChange {
+					next_authorities: c
+						.next_authorities
+						.into_iter()
+						.map(|(id, w)| (sp_consensus_grandpa::AuthorityId::Legacy(id), w))
+						.collect(),
+					delay: c.delay,
+					canon_height: c.canon_height,
+					canon_hash: c.canon_hash,
+				})
+				.collect(),
+		})
+	}
+}
+
+impl<H: Decode + PartialEq, N: Decode + Ord> V2AuthoritySet<H, N> {
+	fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		if let Ok(set) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(set);
+		}
+		#[derive(Decode)]
+		struct LegacyPendingChange<H, N> {
+			next_authorities: Vec<([u8; 32], u64)>,
+			delay: N,
+			canon_height: N,
+			canon_hash: H,
+			delay_kind: DelayKind<N>,
+		}
+		#[derive(Decode)]
+		struct LegacyV2AuthoritySet<H, N> {
+			current_authorities: Vec<([u8; 32], u64)>,
+			set_id: u64,
+			pending_standard_changes: ForkTree<H, N, LegacyPendingChange<H, N>>,
+			pending_forced_changes: Vec<LegacyPendingChange<H, N>>,
+		}
+		let legacy = LegacyV2AuthoritySet::<H, N>::decode_all(&mut &bytes[..])?;
+		let convert = |c: LegacyPendingChange<H, N>| PendingChange {
+			next_authorities: c
+				.next_authorities
+				.into_iter()
+				.map(|(id, w)| (sp_consensus_grandpa::AuthorityId::Legacy(id), w))
+				.collect(),
+			delay: c.delay,
+			canon_height: c.canon_height,
+			canon_hash: c.canon_hash,
+			delay_kind: c.delay_kind,
+		};
+		Ok(Self {
+			current_authorities: legacy
+				.current_authorities
+				.into_iter()
+				.map(|(id, w)| (sp_consensus_grandpa::AuthorityId::Legacy(id), w))
+				.collect(),
+			set_id: legacy.set_id,
+			pending_standard_changes: legacy
+				.pending_standard_changes
+				.map(&mut |_, _, change| convert(change)),
+			pending_forced_changes: legacy
+				.pending_forced_changes
+				.into_iter()
+				.map(convert)
+				.collect(),
+		})
+	}
+}
+
 pub(crate) fn load_decode<B: AuxStore, T: Decode>(
 	backend: &B,
 	key: &[u8],
@@ -156,9 +251,7 @@ pub(crate) fn load_decode<B: AuxStore, T: Decode>(
 
 fn load_voter_set_state<Block: BlockT, B: AuxStore>(
 	backend: &B,
-) -> ClientResult<
-	Option<(VoterSetState<Block>, std::collections::BTreeMap<RoundNumber, Vote<Block::Header>>)>,
-> {
+) -> ClientResult<Option<VoterSetState<Block>>> {
 	backend
 		.get_aux(SET_STATE_KEY)?
 		.map(|bytes| {
@@ -175,11 +268,9 @@ fn load_authority_set<Block: BlockT, B: AuxStore>(
 	if let Ok(set) = AuthoritySet::decode_all(&mut &raw[..]) {
 		return Ok(Some(set))
 	}
+	// Keep pre-PQ authority set records intact on load for rollback compatibility (#63).
 	let set = AuthoritySet::decode_legacy(&raw)
 		.map_err(|e| ClientError::Backend(format!("GRANDPA DB is corrupted: {e}")))?;
-	if set.encode() != raw {
-		backend.insert_aux(&[(AUTHORITY_SET_KEY, set.encode().as_slice())], &[])?;
-	}
 	Ok(Some(set))
 }
 
@@ -193,7 +284,6 @@ fn prepare_persistent_data<Block: BlockT, B: AuxStore>(
 	backend: &B,
 	authority_set: AuthoritySet<Block::Hash, NumberFor<Block>>,
 	mut set_state: VoterSetState<Block>,
-	legacy_votes: std::collections::BTreeMap<RoundNumber, Vote<Block::Header>>,
 ) -> ClientResult<PersistentData<Block>> {
 	let removed = set_state.remove_stale_current_rounds();
 	if removed > 0 {
@@ -205,10 +295,7 @@ fn prepare_persistent_data<Block: BlockT, B: AuxStore>(
 		);
 	}
 
-	Ok(PersistentData {
-		authority_set: authority_set.into(),
-		set_state: (set_state, legacy_votes).into(),
-	})
+	Ok(PersistentData { authority_set: authority_set.into(), set_state: set_state.into() })
 }
 
 fn migrate_from_version0<Block: BlockT, B, G>(
@@ -219,52 +306,57 @@ where
 	B: AuxStore,
 	G: Fn() -> RoundState<Block::Hash, NumberFor<Block>>,
 {
-	CURRENT_VERSION.using_encoded(|s| backend.insert_aux(&[(VERSION_KEY, s)], &[]))?;
+	let Some(raw_set) = backend.get_aux(AUTHORITY_SET_KEY)? else { return Ok(None) };
+	let old_set = V0AuthoritySet::<Block::Hash, NumberFor<Block>>::decode_with_legacy(&raw_set)
+		.map_err(|e| ClientError::Backend(format!("GRANDPA DB is corrupted: {e}")))?;
+	let new_set: AuthoritySet<Block::Hash, NumberFor<Block>> = old_set.into();
 
-	if let Some(old_set) =
-		load_decode::<_, V0AuthoritySet<Block::Hash, NumberFor<Block>>>(backend, AUTHORITY_SET_KEY)?
+	let (last_round_number, last_round_state) = match load_decode::<
+		_,
+		V0VoterSetState<Block::Hash, NumberFor<Block>>,
+	>(backend, SET_STATE_KEY)?
 	{
-		let new_set: AuthoritySet<Block::Hash, NumberFor<Block>> = old_set.into();
-		backend.insert_aux(&[(AUTHORITY_SET_KEY, new_set.encode().as_slice())], &[])?;
+		Some((number, state)) => (number, state),
+		None => (0, genesis_round()),
+	};
 
-		let (last_round_number, last_round_state) = match load_decode::<
-			_,
-			V0VoterSetState<Block::Hash, NumberFor<Block>>,
-		>(backend, SET_STATE_KEY)?
-		{
-			Some((number, state)) => (number, state),
-			None => (0, genesis_round()),
-		};
+	let set_id = new_set.set_id;
 
-		let set_id = new_set.set_id;
+	let base = last_round_state
+		.prevote_ghost
+		.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
 
-		let base = last_round_state.prevote_ghost.expect(
-			"state is for completed round; completed rounds must have a prevote ghost; qed.",
-		);
+	let mut current_rounds = CurrentRounds::<Block>::new();
+	current_rounds.insert(last_round_number + 1, HasVoted::No);
 
-		let mut current_rounds = CurrentRounds::<Block>::new();
-		current_rounds.insert(last_round_number + 1, HasVoted::No);
+	let set_state = VoterSetState::Live {
+		completed_rounds: CompletedRounds::new(
+			CompletedRound {
+				number: last_round_number,
+				state: last_round_state,
+				votes: Vec::new(),
+				base,
+			},
+			set_id,
+			&new_set,
+		),
+		current_rounds,
+	};
 
-		let set_state = VoterSetState::Live {
-			completed_rounds: CompletedRounds::new(
-				CompletedRound {
-					number: last_round_number,
-					state: last_round_state,
-					votes: Vec::new(),
-					base,
-				},
-				set_id,
-				&new_set,
-			),
-			current_rounds,
-		};
+	// Atomically persist version bump and migrated records only after decoding succeeds (#66).
+	let encoded_version = CURRENT_VERSION.encode();
+	let encoded_set = new_set.encode_for_aux();
+	let encoded_state = set_state.encode_for_aux();
+	backend.insert_aux(
+		&[
+			(VERSION_KEY, encoded_version.as_slice()),
+			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+			(SET_STATE_KEY, encoded_state.as_slice()),
+		],
+		&[],
+	)?;
 
-		backend.insert_aux(&[(SET_STATE_KEY, set_state.encode().as_slice())], &[])?;
-
-		return Ok(Some((new_set, set_state)))
-	}
-
-	Ok(None)
+	Ok(Some((new_set, set_state)))
 }
 
 fn migrate_from_version1<Block: BlockT, B, G>(
@@ -275,28 +367,25 @@ where
 	B: AuxStore,
 	G: Fn() -> RoundState<Block::Hash, NumberFor<Block>>,
 {
-	CURRENT_VERSION.using_encoded(|s| backend.insert_aux(&[(VERSION_KEY, s)], &[]))?;
+	let Some(set) = load_authority_set::<Block, _>(backend)? else { return Ok(None) };
+	let set_id = set.set_id;
 
-	if let Some(set) =
-		load_decode::<_, AuthoritySet<Block::Hash, NumberFor<Block>>>(backend, AUTHORITY_SET_KEY)?
-	{
-		let set_id = set.set_id;
+	let completed_rounds = |number, state, base| {
+		CompletedRounds::new(
+			CompletedRound { number, state, votes: Vec::new(), base },
+			set_id,
+			&set,
+		)
+	};
 
-		let completed_rounds = |number, state, base| {
-			CompletedRounds::new(
-				CompletedRound { number, state, votes: Vec::new(), base },
-				set_id,
-				&set,
-			)
-		};
-
-		let set_state = match load_decode::<_, V1VoterSetState<Block::Hash, NumberFor<Block>>>(
+	let set_state =
+		match load_decode::<_, V1VoterSetState<Block::Hash, NumberFor<Block>>>(
 			backend,
 			SET_STATE_KEY,
 		)? {
 			Some(V1VoterSetState::Paused(last_round_number, set_state)) => {
 				let base = set_state.prevote_ghost
-					.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
+				.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
 
 				VoterSetState::Paused {
 					completed_rounds: completed_rounds(last_round_number, set_state, base),
@@ -304,7 +393,7 @@ where
 			},
 			Some(V1VoterSetState::Live(last_round_number, set_state)) => {
 				let base = set_state.prevote_ghost
-					.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
+				.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
 
 				let mut current_rounds = CurrentRounds::<Block>::new();
 				current_rounds.insert(last_round_number + 1, HasVoted::No);
@@ -317,18 +406,25 @@ where
 			None => {
 				let set_state = genesis_round();
 				let base = set_state.prevote_ghost
-					.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
+				.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
 
 				VoterSetState::live(set_id, &set, base)
 			},
 		};
 
-		backend.insert_aux(&[(SET_STATE_KEY, set_state.encode().as_slice())], &[])?;
+	let encoded_version = CURRENT_VERSION.encode();
+	let encoded_set = set.encode_for_aux();
+	let encoded_state = set_state.encode_for_aux();
+	backend.insert_aux(
+		&[
+			(VERSION_KEY, encoded_version.as_slice()),
+			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+			(SET_STATE_KEY, encoded_state.as_slice()),
+		],
+		&[],
+	)?;
 
-		return Ok(Some((set, set_state)))
-	}
-
-	Ok(None)
+	Ok(Some((set, set_state)))
 }
 
 fn migrate_from_version2<Block: BlockT, B, G>(
@@ -339,29 +435,36 @@ where
 	B: AuxStore,
 	G: Fn() -> RoundState<Block::Hash, NumberFor<Block>>,
 {
-	CURRENT_VERSION.using_encoded(|s| backend.insert_aux(&[(VERSION_KEY, s)], &[]))?;
+	let Some(raw_set) = backend.get_aux(AUTHORITY_SET_KEY)? else { return Ok(None) };
+	let old_set = V2AuthoritySet::<Block::Hash, NumberFor<Block>>::decode_with_legacy(&raw_set)
+		.map_err(|e| ClientError::Backend(format!("GRANDPA DB is corrupted: {e}")))?;
+	let new_set: AuthoritySet<Block::Hash, NumberFor<Block>> = old_set.into();
 
-	if let Some(old_set) =
-		load_decode::<_, V2AuthoritySet<Block::Hash, NumberFor<Block>>>(backend, AUTHORITY_SET_KEY)?
-	{
-		let new_set: AuthoritySet<Block::Hash, NumberFor<Block>> = old_set.into();
-		backend.insert_aux(&[(AUTHORITY_SET_KEY, new_set.encode().as_slice())], &[])?;
+	let set_state = match load_voter_set_state::<Block, _>(backend)? {
+		Some(state) => state,
+		None => {
+			let state = genesis_round();
+			let base = state.prevote_ghost.expect(
+				"state is for completed round; completed rounds must have a prevote ghost; qed.",
+			);
 
-		let set_state = match load_decode::<_, VoterSetState<Block>>(backend, SET_STATE_KEY)? {
-			Some(state) => state,
-			None => {
-				let state = genesis_round();
-				let base = state.prevote_ghost
-					.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
+			VoterSetState::live(new_set.set_id, &new_set, base)
+		},
+	};
 
-				VoterSetState::live(new_set.set_id, &new_set, base)
-			},
-		};
+	let encoded_version = CURRENT_VERSION.encode();
+	let encoded_set = new_set.encode_for_aux();
+	let encoded_state = set_state.encode_for_aux();
+	backend.insert_aux(
+		&[
+			(VERSION_KEY, encoded_version.as_slice()),
+			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+			(SET_STATE_KEY, encoded_state.as_slice()),
+		],
+		&[],
+	)?;
 
-		return Ok(Some((new_set, set_state)))
-	}
-
-	Ok(None)
+	Ok(Some((new_set, set_state)))
 }
 
 /// Load or initialize persistent data from backend.
@@ -384,37 +487,37 @@ where
 			if let Some((new_set, set_state)) =
 				migrate_from_version0::<Block, _, _>(backend, &make_genesis_round)?
 			{
-				return prepare_persistent_data(backend, new_set, set_state, Default::default())
+				return prepare_persistent_data(backend, new_set, set_state)
 			}
 		},
 		Some(1) => {
 			if let Some((new_set, set_state)) =
 				migrate_from_version1::<Block, _, _>(backend, &make_genesis_round)?
 			{
-				return prepare_persistent_data(backend, new_set, set_state, Default::default())
+				return prepare_persistent_data(backend, new_set, set_state)
 			}
 		},
 		Some(2) => {
 			if let Some((new_set, set_state)) =
 				migrate_from_version2::<Block, _, _>(backend, &make_genesis_round)?
 			{
-				return prepare_persistent_data(backend, new_set, set_state, Default::default())
+				return prepare_persistent_data(backend, new_set, set_state)
 			}
 		},
 		Some(3) =>
 			if let Some(set) = load_authority_set::<Block, _>(backend)? {
-				let (set_state, legacy_votes) = match load_voter_set_state::<Block, _>(backend)? {
+				let set_state = match load_voter_set_state::<Block, _>(backend)? {
 					Some(state) => state,
 					None => {
 						let state = make_genesis_round();
 						let base = state.prevote_ghost
 							.expect("state is for completed round; completed rounds must have a prevote ghost; qed.");
 
-						(VoterSetState::live(set.set_id, &set, base), Default::default())
+						VoterSetState::live(set.set_id, &set, base)
 					},
 				};
 
-				return prepare_persistent_data(backend, set, set_state, legacy_votes)
+				return prepare_persistent_data(backend, set, set_state)
 			},
 		Some(other) =>
 			return Err(ClientError::Backend(format!("Unsupported GRANDPA DB version: {:?}", other))),
@@ -437,15 +540,19 @@ where
 
 	let genesis_state = VoterSetState::live(0, &genesis_set, base);
 
+	let encoded_version = CURRENT_VERSION.encode();
+	let encoded_set = genesis_set.encode_for_aux();
+	let encoded_state = genesis_state.encode_for_aux();
 	backend.insert_aux(
 		&[
-			(AUTHORITY_SET_KEY, genesis_set.encode().as_slice()),
-			(SET_STATE_KEY, genesis_state.encode().as_slice()),
+			(VERSION_KEY, encoded_version.as_slice()),
+			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+			(SET_STATE_KEY, encoded_state.as_slice()),
 		],
 		&[],
 	)?;
 
-	prepare_persistent_data(backend, genesis_set, genesis_state, Default::default())
+	prepare_persistent_data(backend, genesis_set, genesis_state)
 }
 
 /// Update the authority set on disk after a change.
@@ -462,7 +569,7 @@ where
 	F: FnOnce(&[(&'static [u8], &[u8])]) -> R,
 {
 	// write new authority set state to disk.
-	let encoded_set = set.encode();
+	let encoded_set = set.encode_for_aux();
 
 	if let Some(new_set) = new_set {
 		// we also overwrite the "last completed round" entry with a blank slate
@@ -473,7 +580,7 @@ where
 			set,
 			(new_set.canon_hash, new_set.canon_number),
 		);
-		let encoded = set_state.encode();
+		let encoded = set_state.encode_for_aux();
 
 		write_aux(&[(AUTHORITY_SET_KEY, &encoded_set[..]), (SET_STATE_KEY, &encoded[..])])
 	} else {
@@ -493,7 +600,7 @@ pub(crate) fn update_best_justification<Block: BlockT, F, R>(
 where
 	F: FnOnce(&[(&'static [u8], &[u8])]) -> R,
 {
-	let encoded_justification = justification.encode();
+	let encoded_justification = justification.encode_for_aux();
 	write_aux(&[(BEST_JUSTIFICATION, &encoded_justification[..])])
 }
 
@@ -518,7 +625,7 @@ pub(crate) fn write_voter_set_state<Block: BlockT, B: AuxStore>(
 	backend: &B,
 	state: &VoterSetState<Block>,
 ) -> ClientResult<()> {
-	backend.insert_aux(&[(SET_STATE_KEY, state.encode().as_slice())], &[])
+	backend.insert_aux(&[(SET_STATE_KEY, state.encode_for_aux().as_slice())], &[])
 }
 
 /// Atomically write a concluded round and the corresponding voter set state.
@@ -529,8 +636,8 @@ pub(crate) fn write_concluded_round_and_voter_set_state<Block: BlockT, B: AuxSto
 ) -> ClientResult<()> {
 	let mut round_key = CONCLUDED_ROUNDS.to_vec();
 	round_data.number.using_encoded(|number| round_key.extend(number));
-	let encoded_round = round_data.encode();
-	let encoded_state = state.encode();
+	let encoded_round = round_data.encode_for_aux();
+	let encoded_state = state.encode_for_aux();
 
 	backend.insert_aux(
 		&[(&round_key[..], encoded_round.as_slice()), (SET_STATE_KEY, encoded_state.as_slice())],
@@ -539,10 +646,15 @@ pub(crate) fn write_concluded_round_and_voter_set_state<Block: BlockT, B: AuxSto
 }
 
 #[cfg(test)]
-pub(crate) fn load_authorities<B: AuxStore, H: Decode, N: Decode + Clone + Ord>(
+pub(crate) fn load_authorities<B: AuxStore, H: Decode + PartialEq, N: Decode + Clone + Ord>(
 	backend: &B,
 ) -> Option<AuthoritySet<H, N>> {
-	load_decode::<_, AuthoritySet<H, N>>(backend, AUTHORITY_SET_KEY).expect("backend error")
+	let raw = backend.get_aux(AUTHORITY_SET_KEY).expect("backend error")?;
+	Some(
+		AuthoritySet::<H, N>::decode_all(&mut &raw[..])
+			.or_else(|_| AuthoritySet::<H, N>::decode_legacy(&raw))
+			.expect("GRANDPA DB is corrupted"),
+	)
 }
 
 #[cfg(test)]
@@ -857,19 +969,13 @@ mod test {
 		assert_stale_rounds_repaired(&set_state.read());
 
 		let encoded_after_first_load =
-			load_decode::<_, VoterSetState<Block>>(&client, SET_STATE_KEY)
-				.unwrap()
-				.unwrap()
-				.encode();
+			load_voter_set_state::<Block, _>(&client).unwrap().unwrap().encode();
 		assert_ne!(encoded_before, encoded_after_first_load);
 		assert_eq!(load_decode::<_, u32>(&client, VERSION_KEY).unwrap(), Some(CURRENT_VERSION));
 
 		load_persistent::<Block, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
 		let encoded_after_second_load =
-			load_decode::<_, VoterSetState<Block>>(&client, SET_STATE_KEY)
-				.unwrap()
-				.unwrap()
-				.encode();
+			load_voter_set_state::<Block, _>(&client).unwrap().unwrap().encode();
 		assert_eq!(encoded_after_first_load, encoded_after_second_load);
 	}
 
@@ -899,14 +1005,12 @@ mod test {
 
 		let mut round_key = CONCLUDED_ROUNDS.to_vec();
 		completed_round.number.using_encoded(|number| round_key.extend(number));
+		let raw_round = client.get_aux(&round_key).unwrap().unwrap();
 		assert_eq!(
-			load_decode::<_, CompletedRound<Block>>(&client, &round_key).unwrap(),
-			Some(completed_round),
+			CompletedRound::<Block>::decode_with_legacy(&raw_round).unwrap(),
+			completed_round,
 		);
-		assert_eq!(
-			load_decode::<_, VoterSetState<Block>>(&client, SET_STATE_KEY).unwrap(),
-			Some(voter_set_state),
-		);
+		assert_eq!(load_voter_set_state::<Block, _>(&client).unwrap(), Some(voter_set_state),);
 	}
 }
 

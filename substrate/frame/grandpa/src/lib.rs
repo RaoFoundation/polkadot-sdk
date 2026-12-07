@@ -55,7 +55,11 @@ use sp_consensus_grandpa::{
 };
 #[cfg(feature = "session-keys")]
 use sp_runtime::traits::Zero;
-use sp_runtime::{generic::DigestItem, DispatchResult};
+use sp_runtime::{
+	generic::DigestItem,
+	traits::{CheckedAdd, CheckedMul, Saturating},
+	DispatchResult,
+};
 use sp_session::{GetSessionNumber, GetValidatorCount};
 use sp_staking::{offence::OffenceReportSystem, SessionIndex};
 
@@ -151,8 +155,11 @@ pub mod pallet {
 				}
 
 				// enact the change if we've reached the enacting block
-				if block_number == pending_change.scheduled_at + pending_change.delay {
+				if block_number == pending_change.scheduled_at.saturating_add(pending_change.delay)
+				{
 					Authorities::<T>::put(&pending_change.next_authorities);
+					#[cfg(not(feature = "session-keys"))]
+					CurrentSetId::<T>::mutate(|s| *s = s.saturating_add(1));
 					Self::deposit_event(Event::NewAuthorities {
 						authority_set: pending_change.next_authorities.into_inner(),
 					});
@@ -169,7 +176,7 @@ pub mod pallet {
 					}
 
 					// enact change to paused state
-					if block_number == scheduled_at + delay {
+					if block_number == scheduled_at.saturating_add(delay) {
 						State::<T>::put(StoredState::Paused);
 						Self::deposit_event(Event::Paused);
 					}
@@ -181,7 +188,7 @@ pub mod pallet {
 					}
 
 					// enact change to live state
-					if block_number == scheduled_at + delay {
+					if block_number == scheduled_at.saturating_add(delay) {
 						State::<T>::put(StoredState::Live);
 						Self::deposit_event(Event::Resumed);
 					}
@@ -480,6 +487,9 @@ impl<T: Config> Pallet<T> {
 	pub fn schedule_pause(in_blocks: BlockNumberFor<T>) -> DispatchResult {
 		if let StoredState::Live = State::<T>::get() {
 			let scheduled_at = frame_system::Pallet::<T>::block_number();
+			scheduled_at
+				.checked_add(&in_blocks)
+				.ok_or(sp_runtime::ArithmeticError::Overflow)?;
 			State::<T>::put(StoredState::PendingPause { delay: in_blocks, scheduled_at });
 
 			Ok(())
@@ -492,6 +502,9 @@ impl<T: Config> Pallet<T> {
 	pub fn schedule_resume(in_blocks: BlockNumberFor<T>) -> DispatchResult {
 		if let StoredState::Paused = State::<T>::get() {
 			let scheduled_at = frame_system::Pallet::<T>::block_number();
+			scheduled_at
+				.checked_add(&in_blocks)
+				.ok_or(sp_runtime::ArithmeticError::Overflow)?;
 			State::<T>::put(StoredState::PendingResume { delay: in_blocks, scheduled_at });
 
 			Ok(())
@@ -521,6 +534,9 @@ impl<T: Config> Pallet<T> {
 	) -> DispatchResult {
 		if !PendingChange::<T>::exists() {
 			let scheduled_at = frame_system::Pallet::<T>::block_number();
+			scheduled_at
+				.checked_add(&in_blocks)
+				.ok_or(sp_runtime::ArithmeticError::Overflow)?;
 
 			if forced.is_some() {
 				if NextForced::<T>::get().map_or(false, |next| next > scheduled_at) {
@@ -529,7 +545,13 @@ impl<T: Config> Pallet<T> {
 
 				// only allow the next forced change when twice the window has passed since
 				// this one.
-				NextForced::<T>::put(scheduled_at + in_blocks * 2u32.into());
+				let twice_delay = in_blocks
+					.checked_mul(&2u32.into())
+					.ok_or(sp_runtime::ArithmeticError::Overflow)?;
+				let next_forced = scheduled_at
+					.checked_add(&twice_delay)
+					.ok_or(sp_runtime::ArithmeticError::Overflow)?;
+				NextForced::<T>::put(next_forced);
 			}
 
 			let next_authorities = WeakBoundedVec::<_, T::MaxAuthorities>::force_from(

@@ -388,11 +388,12 @@ where
 		&mut self.block_import
 	}
 
-	fn aux_data(&self, header: &B::Header, _slot: Slot) -> Result<Self::AuxData, ConsensusError> {
+	fn aux_data(&self, header: &B::Header, slot: Slot) -> Result<Self::AuxData, ConsensusError> {
 		authorities(
 			self.client.as_ref(),
 			header.hash(),
 			*header.number() + 1u32.into(),
+			slot,
 			&self.compatibility_mode,
 		)
 	}
@@ -407,7 +408,7 @@ where
 		slot: Slot,
 		authorities: &Self::AuxData,
 	) -> Option<Self::Claim> {
-		let public = authorities.get((*slot % authorities.len() as u64) as usize)?;
+		let public = crate::standalone::slot_author::<P>(slot, authorities)?;
 		let from_slot = match aura_scheme_at(self.client.as_ref(), _header.hash(), slot) {
 			Ok(from_slot) => from_slot,
 			Err(error) => {
@@ -415,7 +416,13 @@ where
 				return None
 			},
 		};
-		let scheme = P::scheme(public, from_slot, slot);
+		let Some(scheme) = P::scheme(public, from_slot, slot) else {
+			log::warn!(
+				target: LOG_TARGET,
+				"Aura authority for slot {slot:?} is incompatible with PQ activation boundary {from_slot:?}",
+			);
+			return None;
+		};
 		let authorities = authorities.to_vec();
 		let keystore = self.keystore.clone();
 		let authority_count = authorities.len();
@@ -446,7 +453,11 @@ where
 	) -> Result<sc_consensus::BlockImportParams<B>, ConsensusError> {
 		let signature_digest_item = {
 			let from_slot = aura_scheme_at(self.client.as_ref(), *header.parent_hash(), slot)?;
-			let scheme = P::scheme(&public, from_slot, slot);
+			let scheme = P::scheme(&public, from_slot, slot).ok_or_else(|| {
+				ConsensusError::CannotSign(format!(
+					"Aura authority is incompatible with PQ activation boundary {from_slot:?} at slot {slot:?}"
+				))
+			})?;
 			let signature = seal_on_blocking_worker::<P>(
 				header_hash.as_ref().to_vec(),
 				scheme,
@@ -593,6 +604,7 @@ fn authorities<A, B, C>(
 	client: &C,
 	parent_hash: B::Hash,
 	context_block_number: NumberFor<B>,
+	slot: Slot,
 	compatibility_mode: &CompatibilityMode<NumberFor<B>>,
 ) -> Result<Vec<A>, ConsensusError>
 where
@@ -618,12 +630,33 @@ where
 		return keys
 			.into_iter()
 			.map(|key| {
-				// The node uses PqAuthorityId, so raw colliding bytes must be escaped
-				// before decoding its tagged wire representation.
 				A::decode(&mut key.encode().as_slice())
 					.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
 			})
 			.collect()
+	}
+
+	if runtime_api
+		.has_api_with::<dyn PqConsensusApi<B>, _>(parent_hash, |version| version >= 2)
+		.map_err(|error| {
+			log::warn!(target: LOG_TARGET, "Could not check PQ Aura API version at {parent_hash:?}: {error:?}");
+			ConsensusError::InvalidAuthoritiesSet
+		})? {
+		if let Some((activate_at, pending_raw)) =
+			runtime_api.pending_aura_authorities(parent_hash).map_err(|error| {
+				log::warn!(target: LOG_TARGET, "Could not fetch pending Aura authorities at {parent_hash:?}: {error:?}");
+				ConsensusError::InvalidAuthoritiesSet
+			})? {
+			if slot >= activate_at {
+				return pending_raw
+					.into_iter()
+					.map(|encoded| {
+						codec::DecodeAll::decode_all(&mut encoded.as_slice())
+							.map_err(|_| ConsensusError::InvalidAuthoritiesSet)
+					})
+					.collect();
+			}
+		}
 	}
 
 	match compatibility_mode {

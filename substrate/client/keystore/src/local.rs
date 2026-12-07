@@ -89,6 +89,11 @@ impl LocalKeystore {
 		self.0.read().key_phrase_by_type(public, key_type)
 	}
 
+	/// Return a clone of the configured keystore password, if any.
+	pub fn password(&self) -> Option<SecretString> {
+		self.0.read().password.clone()
+	}
+
 	/// Insert an anonymous key while retaining the underlying storage error.
 	pub fn insert_anonymous(&self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<()> {
 		self.0.write().insert(key_type, suri, public)
@@ -518,7 +523,9 @@ impl KeystoreInner {
 	/// supports crypto implementations whose public key has no stock typed pair.
 	fn insert(&mut self, key_type: KeyTypeId, suri: &str, public: &[u8]) -> Result<()> {
 		if let Some(path) = self.key_file_path(public, key_type) {
-			Self::write_to_file(path, suri, Some(public))?;
+			// Keys <= 110 bytes already embed the exact public key in the filename,
+			// so persist plain string JSON for rollback compatibility with older binaries.
+			Self::write_to_file(path, suri, (public.len() > 110).then_some(public))?;
 		} else {
 			self.additional.insert((key_type, public.to_vec()), suri.into());
 		}
@@ -1015,5 +1022,32 @@ mod tests {
 		let combined_key = ecdsa_bls381::Public::from_raw(combined_key_raw);
 
 		assert_eq!(combined_key, ecdsa_bls381_key);
+	}
+
+	#[test]
+	fn password_is_accessible_and_short_anonymous_keys_stay_string_json() {
+		let temp_dir = TempDir::new().unwrap();
+		let password = SecretString::from("super-secret".to_owned());
+		let store = LocalKeystore::open(temp_dir.path(), Some(password)).unwrap();
+		assert_eq!(
+			store.password().as_ref().map(|p| p.expose_secret().as_str()),
+			Some("super-secret")
+		);
+
+		let short_pub = [0x42u8; 32];
+		store.insert_anonymous(TEST_KEY_TYPE, "//Alice", &short_pub).unwrap();
+		let short_path = store.0.read().key_file_path(&short_pub, TEST_KEY_TYPE).unwrap();
+		let short_raw = fs::read_to_string(&short_path).unwrap();
+		assert_eq!(serde_json::from_str::<String>(&short_raw).unwrap(), "//Alice");
+		assert_eq!(store.raw_public_keys(TEST_KEY_TYPE).unwrap(), vec![short_pub.to_vec()]);
+
+		let long_pub = vec![0x77u8; 1316];
+		store.insert_anonymous(TEST_KEY_TYPE, "//Bob", &long_pub).unwrap();
+		let long_path = store.0.read().key_file_path(&long_pub, TEST_KEY_TYPE).unwrap();
+		let long_raw = fs::read_to_string(&long_path).unwrap();
+		let (suri, hex_pub): (String, String) = serde_json::from_str(&long_raw).unwrap();
+		assert_eq!(suri, "//Bob");
+		assert_eq!(array_bytes::hex2bytes(&hex_pub).unwrap(), long_pub);
+		assert!(store.raw_public_keys(TEST_KEY_TYPE).unwrap().contains(&long_pub));
 	}
 }

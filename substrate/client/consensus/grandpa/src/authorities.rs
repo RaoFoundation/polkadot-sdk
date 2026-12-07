@@ -339,6 +339,72 @@ where
 		})
 	}
 
+	/// Encode for aux DB persistence, preserving raw 32-byte legacy format while
+	/// every authority in the set and pending changes is legacy (rollback-safe).
+	pub(crate) fn encode_for_aux(&self) -> Vec<u8>
+	where
+		H: codec::Encode + Clone,
+		N: codec::Encode + Clone,
+	{
+		use codec::Encode;
+		#[derive(Encode)]
+		struct LegacyPendingChange<H, N> {
+			next_authorities: Vec<([u8; 32], u64)>,
+			delay: N,
+			canon_height: N,
+			canon_hash: H,
+			delay_kind: DelayKind<N>,
+		}
+		#[derive(Encode)]
+		struct LegacyAuthoritySet<H, N> {
+			current_authorities: Vec<([u8; 32], u64)>,
+			set_id: SetId,
+			pending_standard_changes: ForkTree<H, N, LegacyPendingChange<H, N>>,
+			pending_forced_changes: Vec<LegacyPendingChange<H, N>>,
+			authority_set_changes: AuthoritySetChanges<N>,
+		}
+
+		let all_legacy = self.current_authorities.iter().all(|(id, _)| id.legacy_bytes().is_some()) &&
+			self.pending_standard_changes.iter().all(|(_, _, c)| {
+				c.next_authorities.iter().all(|(id, _)| id.legacy_bytes().is_some())
+			}) &&
+			self.pending_forced_changes
+				.iter()
+				.all(|c| c.next_authorities.iter().all(|(id, _)| id.legacy_bytes().is_some()));
+
+		if !all_legacy {
+			return self.encode();
+		}
+
+		let convert = |change: &PendingChange<H, N>| LegacyPendingChange {
+			next_authorities: change
+				.next_authorities
+				.iter()
+				.map(|(id, w)| (*id.legacy_bytes().expect("checked all_legacy above"), *w))
+				.collect(),
+			delay: change.delay.clone(),
+			canon_height: change.canon_height.clone(),
+			canon_hash: change.canon_hash.clone(),
+			delay_kind: change.delay_kind.clone(),
+		};
+
+		let legacy = LegacyAuthoritySet {
+			current_authorities: self
+				.current_authorities
+				.iter()
+				.map(|(id, w)| (*id.legacy_bytes().expect("checked all_legacy above"), *w))
+				.collect(),
+			set_id: self.set_id,
+			pending_standard_changes: self
+				.pending_standard_changes
+				.clone()
+				.map(&mut |_, _, change| convert(&change)),
+			pending_forced_changes: self.pending_forced_changes.iter().map(convert).collect(),
+			authority_set_changes: self.authority_set_changes.clone(),
+		};
+		legacy.encode()
+	}
+
 	/// Get the current set id and a reference to the current authority set.
 	pub(crate) fn current(&self) -> (u64, &[(AuthorityId, u64)]) {
 		(self.set_id, &self.current_authorities[..])

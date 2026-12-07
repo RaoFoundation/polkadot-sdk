@@ -707,6 +707,10 @@ impl_runtime_apis! {
 		fn pq_aura_from_slot() -> Option<sp_consensus_aura::Slot> {
 			None
 		}
+
+		fn pending_aura_authorities() -> Option<(sp_consensus_aura::Slot, Vec<Vec<u8>>)> {
+			None
+		}
 	}
 
 	impl sp_consensus_babe::BabeApi<Block> for Runtime {
@@ -808,7 +812,8 @@ impl_runtime_apis! {
 		}
 
 		fn pq_grandpa_from_set_id() -> Option<sp_consensus_grandpa::SetId> {
-			None
+			sp_io::storage::get(b":pq_grandpa_from_set_id")
+				.and_then(|raw| sp_consensus_grandpa::SetId::decode(&mut &raw[..]).ok())
 		}
 	}
 

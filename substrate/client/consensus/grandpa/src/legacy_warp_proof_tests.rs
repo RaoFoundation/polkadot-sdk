@@ -32,7 +32,7 @@ fn outer_legacy_warp_proof_decodes_colliding_signed_precommits() {
 		Default::default(),
 	);
 	bytes.extend(header.encode());
-	bytes.extend(legacy_justification_bytes(hash).encode());
+	bytes.extend(legacy_justification_bytes(hash));
 	bytes.push(1);
 	let proof = WarpSyncProof::<Block>::decode_with_legacy(&bytes).unwrap();
 	assert_eq!(proof.proofs.len(), 1);

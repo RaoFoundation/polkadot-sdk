@@ -3,10 +3,10 @@
 #![allow(clippy::arithmetic_side_effects)]
 extern crate alloc;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 #[cfg(feature = "serde")]
 use alloc::{format, string::String};
-use codec::{Decode, DecodeWithMemTracking, Encode, EncodeLike, MaxEncodedLen};
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use fips205::traits::{KeyGen, SerDes, Signer as _, Verifier as _};
 use rand_core::CryptoRngCore;
@@ -120,9 +120,13 @@ ml_dsa_scheme!(MlDsa87, ml_dsa_87, "ml-dsa-87", 2592, 4627);
 #[codec(crate = codec)]
 #[repr(u8)]
 pub enum ConsensusSchemeId {
+	#[codec(index = 1)]
 	SlhDsaShake128s = 1,
+	#[codec(index = 2)]
 	MlDsa44 = 2,
+	#[codec(index = 3)]
 	MlDsa65 = 3,
+	#[codec(index = 4)]
 	MlDsa87 = 4,
 }
 
@@ -179,11 +183,18 @@ impl ConsensusSchemeId {
 	}
 }
 
-/// Legacy Sr25519/Ed25519 keys whose first byte collides with a wire tag are
-/// escaped with `0x80`; all other legacy keys retain their raw 32-byte encoding.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, TypeInfo)]
+/// Consensus authority public key supporting legacy 32-byte keys and tagged PQ schemes.
+///
+/// Uses standard derived enum SCALE encoding (`0x00 || [u8; 32]` for `Legacy`,
+/// `0x01 || scheme || Compact(len) || public` for `Pq` with exact scheme-length
+/// validation in `Decode`), matching its `TypeInfo` metadata so generic metadata-driven
+/// clients encode and decode authority values identically.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Encode, TypeInfo)]
+#[codec(crate = codec)]
 pub enum PqAuthorityId {
+	#[codec(index = 0)]
 	Legacy([u8; 32]),
+	#[codec(index = 1)]
 	Pq { scheme: ConsensusSchemeId, public: Vec<u8> },
 }
 
@@ -206,8 +217,35 @@ impl PqAuthorityId {
 		}
 	}
 
+	/// Raw, scheme-untagged public key material.
+	///
+	/// This view drops the scheme tag (for example, both `Legacy` and `SlhDsaShake128s`
+	/// have 32 raw bytes) and must NOT be round-tripped through [`Self::from_raw_vec`]
+	/// or [`ByteArray::from_slice`]. Use [`Self::to_raw_vec`] / [`Self::encoded_bytes`]
+	/// for lossless wire encoding or [`Self::keystore_public_bytes`] for keystore lookup.
 	pub fn as_slice(&self) -> &[u8] {
 		self.as_ref()
+	}
+
+	/// Raw, scheme-untagged public key bytes (alias of [`Self::as_slice`]).
+	pub fn raw_public_bytes(&self) -> &[u8] {
+		self.as_ref()
+	}
+
+	/// Canonical SCALE wire encoding of this authority (lossless across Legacy and PQ).
+	pub fn encoded_bytes(&self) -> Vec<u8> {
+		self.encode()
+	}
+
+	/// Public key bytes used to index or sign with this authority in a Substrate keystore.
+	///
+	/// Legacy authorities use their raw 32-byte Ed25519/Sr25519 public key; PQ
+	/// authorities use their canonical SCALE-encoded `PqAuthorityId`.
+	pub fn keystore_public_bytes(&self) -> Cow<'_, [u8]> {
+		match self {
+			Self::Legacy(bytes) => Cow::Borrowed(bytes.as_slice()),
+			Self::Pq { .. } => Cow::Owned(self.encode()),
+		}
 	}
 
 	/// Decode authorities returned by a runtime predating `PqConsensusApi`.
@@ -274,7 +312,7 @@ impl sp_core::crypto::CryptoType for PqAuthorityId {
 impl sp_core::crypto::Derive for PqAuthorityId {}
 
 impl ByteArray for PqAuthorityId {
-	const LEN: usize = 1 + MlDsa87::PUBLIC_LEN;
+	const LEN: usize = 1 + 1 + 2 + MlDsa87::PUBLIC_LEN;
 
 	fn from_slice(data: &[u8]) -> Result<Self, ()> {
 		Self::from_raw_vec(data).ok_or(())
@@ -337,69 +375,38 @@ impl From<sp_core::ed25519::Public> for PqAuthorityId {
 impl TryFrom<&[u8]> for PqAuthorityId {
 	type Error = ();
 	fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-		if bytes.len() == 32 {
-			Ok(Self::Legacy(bytes.try_into().map_err(|_| ())?))
-		} else {
-			Self::decode(&mut &bytes[..]).map_err(|_| ())
-		}
-	}
-}
-
-impl Encode for PqAuthorityId {
-	fn size_hint(&self) -> usize {
-		match self {
-			Self::Legacy(bytes) => 32 + usize::from((0x80..=0x84).contains(&bytes[0])),
-			Self::Pq { public, .. } => 1 + public.len(),
-		}
-	}
-
-	fn encode_to<T: codec::Output + ?Sized>(&self, dest: &mut T) {
-		match self {
-			Self::Legacy(bytes) => {
-				if (0x80..=0x84).contains(&bytes[0]) {
-					dest.push_byte(0x80);
-				}
-				dest.write(bytes);
-			},
-			Self::Pq { scheme, public } => {
-				dest.push_byte((*scheme as u8).saturating_add(0x80));
-				dest.write(public);
-			},
-		}
+		Self::from_raw_vec(bytes).ok_or(())
 	}
 }
 
 impl Decode for PqAuthorityId {
 	fn decode<I: codec::Input>(input: &mut I) -> Result<Self, codec::Error> {
-		let tag = input.read_byte()?;
-		// 0x80 escapes legacy keys whose first byte is in the tag range. All
-		// other legacy keys retain their original raw 32-byte representation.
-		if tag == 0x80 {
-			let mut bytes = [0; 32];
-			input.read(&mut bytes)?;
-			return Ok(Self::Legacy(bytes));
+		match input.read_byte()? {
+			0 => {
+				let mut bytes = [0; 32];
+				input.read(&mut bytes)?;
+				Ok(Self::Legacy(bytes))
+			},
+			1 => {
+				let scheme = ConsensusSchemeId::decode(input)?;
+				let len = usize::try_from(codec::Compact::<u32>::decode(input)?.0)
+					.map_err(|_| codec::Error::from("invalid PQ authority public key length"))?;
+				if len != scheme.public_len() {
+					return Err("invalid PQ authority public key length".into());
+				}
+				let mut public = alloc::vec![0; len];
+				input.read(&mut public)?;
+				Ok(Self::Pq { scheme, public })
+			},
+			_ => Err("invalid PqAuthorityId variant".into()),
 		}
-		let Some(scheme) = (match tag {
-			0x81 => Some(ConsensusSchemeId::SlhDsaShake128s),
-			0x82 => Some(ConsensusSchemeId::MlDsa44),
-			0x83 => Some(ConsensusSchemeId::MlDsa65),
-			0x84 => Some(ConsensusSchemeId::MlDsa87),
-			_ => None,
-		}) else {
-			let mut bytes = [tag; 32];
-			input.read(&mut bytes[1..])?;
-			return Ok(Self::Legacy(bytes));
-		};
-		let mut public = alloc::vec![0; scheme.public_len()];
-		input.read(&mut public)?;
-		Ok(Self::Pq { scheme, public })
 	}
 }
-impl EncodeLike for PqAuthorityId {}
 impl DecodeWithMemTracking for PqAuthorityId {}
 impl MaxEncodedLen for PqAuthorityId {
 	fn max_encoded_len() -> usize {
-		1 + MlDsa87::PUBLIC_LEN
+		// 1-byte enum variant + 1-byte scheme + 2-byte Compact(2592) + 2592 public bytes.
+		1 + 1 + 2 + MlDsa87::PUBLIC_LEN
 	}
 }
 

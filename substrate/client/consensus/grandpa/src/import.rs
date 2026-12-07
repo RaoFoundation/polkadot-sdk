@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use codec::Decode;
+use codec::{Decode, DecodeAll};
 use log::debug;
 use parking_lot::Mutex;
 use std::{
@@ -215,14 +215,14 @@ pub fn find_legacy_change<N: codec::Codec>(
 		}
 		let mut input = &item[..];
 		let kind = u8::decode(&mut input).ok()?;
-		let (median, list) = if kind == 1 {
+		let (median, list) = if !forced && kind == 1 {
 			(
 				None,
 				subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities_from(
 					&mut input,
 				)?,
 			)
-		} else if kind == 2 && forced {
+		} else if forced && kind == 2 {
 			(
 				Some(codec::Decode::decode(&mut input).ok()?),
 				subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities_from(
@@ -238,6 +238,66 @@ pub fn find_legacy_change<N: codec::Codec>(
 		}
 		Some((median, ScheduledChange { next_authorities: list, delay }))
 	})
+}
+
+/// Exact-length decoder for a canonical `ConsensusLog::ScheduledChange` digest.
+pub(crate) fn find_scheduled_change_exact<B: BlockT>(
+	header: &B::Header,
+) -> Option<ScheduledChange<NumberFor<B>>> {
+	header.digest().convert_first(|log| {
+		let (id, item) = log.as_consensus()?;
+		if id != GRANDPA_ENGINE_ID {
+			return None;
+		}
+		match ConsensusLog::<NumberFor<B>>::decode_all(&mut &item[..]).ok()? {
+			ConsensusLog::ScheduledChange(change) => Some(change),
+			_ => None,
+		}
+	})
+}
+
+/// Exact-length decoder for a canonical `ConsensusLog::ForcedChange` digest.
+pub(crate) fn find_forced_change_exact<B: BlockT>(
+	header: &B::Header,
+) -> Option<(NumberFor<B>, ScheduledChange<NumberFor<B>>)> {
+	header.digest().convert_first(|log| {
+		let (id, item) = log.as_consensus()?;
+		if id != GRANDPA_ENGINE_ID {
+			return None;
+		}
+		match ConsensusLog::<NumberFor<B>>::decode_all(&mut &item[..]).ok()? {
+			ConsensusLog::ForcedChange(median, change) => Some((median, change)),
+			_ => None,
+		}
+	})
+}
+
+/// Stateless scheduled-change decoder for warp proofs and pruned ancient imports.
+///
+/// Exact-length canonical SCALE (`PqAuthorityId` >= 33 bytes) and exact-length legacy raw
+/// (32 bytes) digests are disjoint for every non-empty authority list.
+pub(crate) fn find_scheduled_change_stateless<B: BlockT>(
+	header: &B::Header,
+	allow_legacy: bool,
+) -> Option<ScheduledChange<NumberFor<B>>> {
+	if let Some(change) = find_scheduled_change_exact::<B>(header) {
+		return Some(change);
+	}
+	if allow_legacy {
+		return find_legacy_change::<NumberFor<B>>(header, false).map(|(_, change)| change);
+	}
+	None
+}
+
+/// Stateless forced-change decoder for pruned ancient block imports.
+pub(crate) fn find_forced_change_stateless<B: BlockT>(
+	header: &B::Header,
+) -> Option<(NumberFor<B>, ScheduledChange<NumberFor<B>>)> {
+	if let Some(change) = find_forced_change_exact::<B>(header) {
+		return Some(change);
+	}
+	find_legacy_change::<NumberFor<B>>(header, true)
+		.and_then(|(median, change)| median.map(|m| (m, change)))
 }
 
 /// Checks the given header for a consensus digest signalling a **standard** scheduled change and
@@ -295,48 +355,61 @@ where
 		&self,
 		header: &Block::Header,
 		hash: Block::Hash,
-	) -> Option<PendingChange<Block::Hash, NumberFor<Block>>> {
+	) -> Result<Option<PendingChange<Block::Hash, NumberFor<Block>>>, ConsensusError> {
 		// check for forced authority set hard forks
 		if let Some(change) = self.authority_set_hard_forks.lock().get(&hash) {
-			return Some(change.clone())
+			return Ok(Some(change.clone()))
 		}
 
-		// check for forced change.
+		if header.number().is_zero() {
+			return Ok(None);
+		}
+
+		// Select the authority codec from the parent state that executed this block,
+		// propagating lookup errors instead of silently dropping handoff digests.
 		let legacy = !self
 			.inner
 			.runtime_api()
 			.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
 				*header.parent_hash(),
 			)
-			.ok()?;
+			.map_err(|e| {
+				ConsensusError::ClientImport(format!(
+					"Could not inspect GRANDPA authority codec at parent {:?}: {e}",
+					header.parent_hash(),
+				))
+			})?;
+		// check for forced change.
 		if let Some((median_last_finalized, change)) = if legacy {
 			find_legacy_change::<NumberFor<Block>>(header, true)
 				.and_then(|(median, change)| median.map(|m| (m, change)))
 		} else {
-			find_forced_change::<Block>(header)
+			find_forced_change_exact::<Block>(header)
 		} {
-			return Some(PendingChange {
+			return Ok(Some(PendingChange {
 				next_authorities: change.next_authorities,
 				delay: change.delay,
 				canon_height: *header.number(),
 				canon_hash: hash,
 				delay_kind: DelayKind::Best { median_last_finalized },
-			})
+			}))
 		}
 
 		// check normal scheduled change.
-		let change = if legacy {
-			find_legacy_change::<NumberFor<Block>>(header, false).map(|(_, change)| change)?
+		let Some(change) = (if legacy {
+			find_legacy_change::<NumberFor<Block>>(header, false).map(|(_, change)| change)
 		} else {
-			find_scheduled_change::<Block>(header)?
+			find_scheduled_change_exact::<Block>(header)
+		}) else {
+			return Ok(None);
 		};
-		Some(PendingChange {
+		Ok(Some(PendingChange {
 			next_authorities: change.next_authorities,
 			delay: change.delay,
 			canon_height: *header.number(),
 			canon_hash: hash,
 			delay_kind: DelayKind::Finalized,
-		})
+		}))
 	}
 
 	fn make_authorities_changes(
@@ -384,7 +457,7 @@ where
 		}
 
 		let number = *(block.header.number());
-		let maybe_change = self.check_new_change(&block.header, hash);
+		let maybe_change = self.check_new_change(&block.header, hash)?;
 
 		// returns a function for checking whether a block is a descendent of another
 		// consistent with querying client directly after importing the block.
@@ -587,6 +660,21 @@ where
 				let (authority_set, new_set) = match warp_sync_authority_set {
 					Some(authority_set) => authority_set,
 					None => {
+						let pending_change_key = [
+							sp_core::hashing::twox_128(b"Grandpa"),
+							sp_core::hashing::twox_128(b"PendingChange"),
+						]
+						.concat();
+						if self
+							.inner
+							.storage(hash, &sp_core::storage::StorageKey(pending_change_key))
+							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+							.is_some()
+						{
+							return Err(ConsensusError::ClientImport(
+								"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active without a verified warp proof".into(),
+							));
+						}
 						let legacy = !self
 							.inner
 							.runtime_api()
@@ -673,8 +761,12 @@ where
 		}
 
 		if number <= self.inner.info().finalized_number {
-			// Importing an old block. Just save justifications and authority set changes
-			if self.check_new_change(&block.header, hash).is_some() {
+			// Importing an old block (e.g. gap sync where parent state may be pruned).
+			// Detect authority changes statelessly so pruned state never skips a change.
+			let has_change = self.authority_set_hard_forks.lock().contains_key(&hash) ||
+				find_forced_change_stateless::<Block>(&block.header).is_some() ||
+				find_scheduled_change_stateless::<Block>(&block.header, true).is_some();
+			if has_change {
 				if block.justifications.is_none() {
 					if self.skip_block_justifications(&hash) {
 						log::warn!(
@@ -935,7 +1027,6 @@ where
 			if number.is_zero() { hash } else { *header.parent_hash() },
 		)
 		.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-		self.authority_set.set_pq_grandpa_from_set_id(activation);
 
 		let justification = GrandpaJustification::decode_and_verify_finalizes_with_activation(
 			&justification.1,
@@ -950,6 +1041,7 @@ where
 			Ok(justification) => justification,
 		};
 
+		let prev_finalized = self.inner.info().finalized_number;
 		let result = environment::finalize_block(
 			self.inner.clone(),
 			&self.authority_set,
@@ -961,6 +1053,17 @@ where
 			Some(&self.justification_sender),
 			self.telemetry.clone(),
 		);
+
+		if result.is_ok() && number > prev_finalized {
+			if let Ok(updated) = crate::pq_grandpa_from_set_id::<Block, Client>(&*self.inner, hash)
+			{
+				let current = self.authority_set.pq_grandpa_from_set_id();
+				// Never regress live PQ activation from a verified Some(_) back to None.
+				if current.value().is_none() || updated.value().is_some() {
+					self.authority_set.set_pq_grandpa_from_set_id(updated);
+				}
+			}
+		}
 
 		match result {
 			Err(CommandOrError::VoterCommand(command)) => {

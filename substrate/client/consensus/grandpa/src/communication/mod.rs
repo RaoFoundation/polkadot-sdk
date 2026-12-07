@@ -40,7 +40,7 @@ use std::{
 	time::Duration,
 };
 
-use codec::{Decode, DecodeAll, Encode};
+use codec::{Decode, Encode};
 use finality_grandpa::{
 	voter,
 	voter_set::VoterSet,
@@ -234,6 +234,9 @@ pub(crate) struct NetworkBridge<B: BlockT, N: Network<B>, S: Syncing<B>> {
 	// multi-producer-*multi*-consumer channel implementation.
 	gossip_validator_report_stream: Arc<Mutex<TracingUnboundedReceiver<PeerReport>>>,
 
+	/// Lazily started shared worker thread for PQ GRANDPA vote signing (#106).
+	pq_signer: SharedPqSigner<B::Header>,
+
 	telemetry: Option<TelemetryHandle>,
 }
 
@@ -272,6 +275,12 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			// available to peers potentially stuck on a previous round.
 			let completed = set_state.read().completed_rounds();
 			let (set_id, voters) = completed.set_info();
+			let legacy_voters = voters.iter().all(|v| v.legacy_bytes().is_some());
+			let completed_activation = if legacy_voters {
+				PqGrandpaActivation::Legacy(None)
+			} else {
+				PqGrandpaActivation::Legacy(Some(set_id))
+			};
 			validator.note_set(SetId(set_id), voters.to_vec(), |_, _| {});
 			for round in completed.iter() {
 				let topic = round_topic::<B>(round.number, set_id);
@@ -286,8 +295,11 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 						round: Round(round.number),
 						set_id: SetId(set_id),
 					});
+					let encoded = message
+						.encode_with_legacy(completed_activation)
+						.unwrap_or_else(|_| message.encode());
 
-					gossip_engine.lock().register_gossip_message(topic, message.encode());
+					gossip_engine.lock().register_gossip_message(topic, encoded);
 				}
 
 				trace!(
@@ -312,6 +324,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			neighbor_sender: neighbor_packet_sender,
 			neighbor_packet_worker: Arc::new(Mutex::new(neighbor_packet_worker)),
 			gossip_validator_report_stream: Arc::new(Mutex::new(report_stream)),
+			pq_signer: Arc::new(Mutex::new(None)),
 			telemetry,
 		}
 	}
@@ -355,7 +368,10 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 		let telemetry = self.telemetry.clone();
 		let incoming =
 			self.gossip_engine.lock().messages_for(topic).filter_map(move |notification| {
-				let decoded = GossipMessage::<B>::decode_all(&mut &notification.message[..]);
+				let decoded = GossipMessage::<B>::decode_with_legacy(
+					&notification.message,
+					pq_grandpa_from_set_id,
+				);
 
 				match decoded {
 					Err(ref e) => {
@@ -420,7 +436,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			});
 
 		let (tx, out_rx) = mpsc::channel(0);
-		let (signing_sender, signing_receiver) = spawn_slh_signing_worker::<B::Header>();
+		let (signing_response_tx, signing_receiver) = mpsc::unbounded();
 		let outgoing = OutgoingMessages::<B> {
 			keystore,
 			pq_grandpa_from_set_id,
@@ -428,7 +444,8 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> NetworkBridge<B, N, S> {
 			set_id: set_id.0,
 			network: self.gossip_engine.clone(),
 			sender: tx,
-			signing_sender: Some(signing_sender),
+			pq_signer: self.pq_signer.clone(),
+			signing_response_tx,
 			signing_receiver,
 			pending_slh_signature: false,
 			has_voted,
@@ -717,6 +734,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>> Clone for NetworkBridge<B, N, S> {
 			neighbor_sender: self.neighbor_sender.clone(),
 			neighbor_packet_worker: self.neighbor_packet_worker.clone(),
 			gossip_validator_report_stream: self.gossip_validator_report_stream.clone(),
+			pq_signer: self.pq_signer.clone(),
 			telemetry: self.telemetry.clone(),
 		}
 	}
@@ -743,7 +761,8 @@ pub(crate) struct OutgoingMessages<Block: BlockT> {
 	keystore: Option<LocalIdKeystore>,
 	pq_grandpa_from_set_id: PqGrandpaActivation,
 	sender: mpsc::Sender<SignedMessage<Block::Header>>,
-	signing_sender: Option<std::sync::mpsc::Sender<SigningRequest<Block::Header>>>,
+	pq_signer: SharedPqSigner<Block::Header>,
+	signing_response_tx: mpsc::UnboundedSender<SigningResponse<Block::Header>>,
 	signing_receiver: mpsc::UnboundedReceiver<SigningResponse<Block::Header>>,
 	pending_slh_signature: bool,
 	network: Arc<Mutex<GossipEngine<Block>>>,
@@ -762,16 +781,26 @@ struct SigningRequest<Header: sp_runtime::traits::Header> {
 type SigningResponse<Header> =
 	(<Header as sp_runtime::traits::Header>::Hash, Result<SignedMessage<Header>, Error>);
 
-fn spawn_slh_signing_worker<Header: sp_runtime::traits::Header>() -> (
-	std::sync::mpsc::Sender<SigningRequest<Header>>,
-	mpsc::UnboundedReceiver<SigningResponse<Header>>,
-) {
-	let (request_tx, request_rx) = std::sync::mpsc::channel::<SigningRequest<Header>>();
-	let (response_tx, response_rx) = mpsc::unbounded::<SigningResponse<Header>>();
+struct PqSigningJob<Header: sp_runtime::traits::Header> {
+	request: SigningRequest<Header>,
+	response_tx: mpsc::UnboundedSender<SigningResponse<Header>>,
+}
+
+type SharedPqSigner<Header> = Arc<Mutex<Option<std::sync::mpsc::Sender<PqSigningJob<Header>>>>>;
+
+fn ensure_pq_signing_worker<Header: sp_runtime::traits::Header>(
+	slot: &SharedPqSigner<Header>,
+) -> Result<std::sync::mpsc::Sender<PqSigningJob<Header>>, Error> {
+	let mut guard = slot.lock();
+	if let Some(sender) = guard.as_ref() {
+		return Ok(sender.clone());
+	}
+	let (request_tx, request_rx) = std::sync::mpsc::channel::<PqSigningJob<Header>>();
 	std::thread::Builder::new()
-		.name("grandpa-slh-signer".into())
+		.name("grandpa-pq-signer".into())
 		.spawn(move || {
-			while let Ok(request) = request_rx.recv() {
+			while let Ok(job) = request_rx.recv() {
+				let request = job.request;
 				let target_hash = *request.message.target().0;
 				debug!(
 					target: LOG_TARGET,
@@ -799,13 +828,14 @@ fn spawn_slh_signing_worker<Header: sp_runtime::traits::Header>() -> (
 					target_hash,
 					if result.is_ok() { "success" } else { "failed" },
 				);
-				if response_tx.unbounded_send((target_hash, result)).is_err() {
-					break
-				}
+				let _ = job.response_tx.unbounded_send((target_hash, result));
 			}
 		})
-		.expect("creating the GRANDPA SLH signing thread must succeed");
-	(request_tx, response_rx)
+		.map_err(|error| {
+			Error::Signing(format!("Failed to start GRANDPA PQ signing worker: {error}"))
+		})?;
+	*guard = Some(request_tx.clone());
+	Ok(request_tx)
 }
 
 impl<Block: BlockT> OutgoingMessages<Block> {
@@ -833,7 +863,10 @@ impl<Block: BlockT> OutgoingMessages<Block> {
 
 		self.network.lock().announce(target_hash, None);
 		let topic = round_topic::<Block>(self.round, self.set_id);
-		self.network.lock().gossip_message(topic, message.encode(), false);
+		let encoded = message
+			.encode_with_legacy(self.pq_grandpa_from_set_id)
+			.unwrap_or_else(|_| message.encode());
+		self.network.lock().gossip_message(topic, encoded, false);
 	}
 }
 
@@ -934,11 +967,13 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 				request.message.target().0,
 			);
 			self.pending_slh_signature = true;
-			self.signing_sender
-				.as_ref()
-				.expect("SLH signing worker is created for every outgoing sink; qed")
-				.send(request)
-				.map_err(|_| Error::Signing("GRANDPA SLH signing worker stopped".into()))?;
+			let worker = ensure_pq_signing_worker(&self.pq_signer)?;
+			let job = PqSigningJob { request, response_tx: self.signing_response_tx.clone() };
+			if worker.send(job).is_err() {
+				self.pending_slh_signature = false;
+				*self.pq_signer.lock() = None;
+				return Err(Error::Signing("GRANDPA PQ signing worker stopped".into()));
+			}
 			return Ok(())
 		}
 

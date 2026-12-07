@@ -96,8 +96,14 @@ sp_api::decl_runtime_apis! {
 	}
 
 	/// Post-quantum consensus activation, selected at the parent block.
+	#[api_version(2)]
 	pub trait PqConsensusApi {
 		/// Aura seals at or after this slot use the scheme on each PQ authority.
 		fn pq_aura_from_slot() -> Option<Slot>;
+
+		/// Scheduled Aura authority set waiting to activate at or after the returned slot.
+		///
+		/// Authorities are SCALE-encoded `AuthorityId` bytes.
+		fn pending_aura_authorities() -> Option<(Slot, Vec<Vec<u8>>)>;
 	}
 }

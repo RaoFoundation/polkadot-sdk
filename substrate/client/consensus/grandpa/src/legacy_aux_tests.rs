@@ -358,7 +358,9 @@ fn legacy_authority_set_survives_codec_change() {
 	let loaded =
 		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
 	assert_eq!(*loaded.authority_set.inner(), authority_set);
-	assert_eq!(client.get_aux(AUTHORITY_SET_KEY).unwrap().unwrap(), authority_set.encode());
+	// Pre-PQ authority set remains in rollback-compatible legacy encoding on load (#63).
+	assert_eq!(client.get_aux(AUTHORITY_SET_KEY).unwrap().unwrap(), raw);
+	assert_eq!(authority_set.encode_for_aux(), raw);
 	let restored =
 		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
 	assert_eq!(*restored.authority_set.inner(), authority_set);
@@ -448,7 +450,10 @@ fn live_legacy_precommit_without_signatures_survives_restart() {
 		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
 	assert_eq!(loaded.set_state.read().completed_rounds(), set_state.completed_rounds());
 	let vote = loaded.set_state.has_voted(6);
-	assert_eq!(vote, HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32])));
+	assert!(matches!(
+		vote,
+		HasVoted::Yes(ref id, Vote::Precommit(..)) if *id == AuthorityId::Legacy([0x82; 32])
+	));
 	assert!(!vote.can_propose());
 	assert!(!vote.can_prevote());
 	assert!(!vote.can_precommit());
@@ -499,17 +504,141 @@ fn live_legacy_precommit_is_replayed_without_weakening_vote_barrier() {
 
 	let loaded =
 		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
-	let replay = loaded.set_state.vote_for_replay(6, Some(&AuthorityId::Legacy([0x82; 32])));
-	assert_eq!(
-		replay,
-		HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), Vote::Precommit(None, prevote, precommit),)
+	let expected_vote = HasVoted::Yes(
+		AuthorityId::Legacy([0x82; 32]),
+		Vote::Precommit(None, prevote.clone(), precommit.clone()),
 	);
+	let replay = loaded.set_state.vote_for_replay(6, Some(&AuthorityId::Legacy([0x82; 32])));
+	assert_eq!(replay, expected_vote);
 	assert!(!replay.can_propose());
 	assert!(!replay.can_prevote());
 	assert!(!replay.can_precommit());
+	assert_eq!(loaded.set_state.has_voted(6), expected_vote);
+	// Persisting and reloading preserves the exact replay vote across double restarts (#62).
+	write_voter_set_state(&client, &loaded.set_state.read()).unwrap();
+	let reloaded =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
 	assert_eq!(
-		loaded.set_state.has_voted(6),
-		HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32])),
-		"replay must not weaken the persistent legacy vote barrier"
+		reloaded.set_state.vote_for_replay(6, Some(&AuthorityId::Legacy([0x82; 32]))),
+		expected_vote
+	);
+	assert_eq!(
+		reloaded.set_state.vote_for_replay(6, Some(&AuthorityId::Legacy([0x42; 32]))),
+		HasVoted::No
+	);
+}
+
+#[test]
+fn unsigned_legacy_prevote_can_advance_to_precommit_and_survives_stale_pruning() {
+	let client = MemoryAux::default();
+	let authority_set = AuthoritySet::<H256, u64>::new(
+		vec![(AuthorityId::Legacy([0x82; 32]), 1)],
+		0,
+		ForkTree::new(),
+		Vec::new(),
+		AuthoritySetChanges::empty(),
+	)
+	.unwrap();
+	let set_state = voter_set_state_with_stale_rounds(&authority_set);
+	let mut raw = Vec::new();
+	match &set_state {
+		VoterSetState::Live { completed_rounds, .. } => {
+			raw.push(0);
+			raw.extend(encode_legacy_completed_rounds(completed_rounds));
+		},
+		_ => unreachable!(),
+	}
+	// Include stale round 4 plus live round 6 with an unsigned Prevote so startup prunes & writes.
+	let prevote = Prevote::<<TestBlock as BlockT>::Header>::new(H256::from([21; 32]), 6);
+	raw.extend(codec::Compact(2u32).encode());
+	raw.extend(4u64.encode());
+	raw.push(0);
+	raw.extend(6u64.encode());
+	raw.push(1);
+	raw.extend([0x82; 32]);
+	raw.extend([1, 0]);
+	raw.extend(prevote.encode());
+	client
+		.insert_aux(
+			&[
+				(VERSION_KEY, &3u32.encode()[..]),
+				(AUTHORITY_SET_KEY, authority_set.encode_for_aux().as_slice()),
+				(SET_STATE_KEY, &raw[..]),
+			],
+			&[],
+		)
+		.unwrap();
+
+	let loaded =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	let vote = loaded.set_state.has_voted(6);
+	assert_eq!(
+		vote,
+		HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), Vote::Prevote(None, prevote.clone()))
+	);
+	// Resumed round can still advance to Precommit cleanly (#40) and persists across restart (#62).
+	assert!(!vote.can_propose());
+	assert!(!vote.can_prevote());
+	assert!(vote.can_precommit());
+
+	let restarted =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	assert_eq!(
+		restarted.set_state.vote_for_replay(6, Some(&AuthorityId::Legacy([0x82; 32]))),
+		vote
+	);
+}
+
+#[test]
+fn v0_v1_v2_migrations_handle_colliding_keys_and_do_not_bump_version_on_error() {
+	// Corrupted v2 AUTHORITY_SET_KEY must fail WITHOUT bumping VERSION_KEY to 3 (#66).
+	let client = MemoryAux::default();
+	client
+		.insert_aux(
+			&[(VERSION_KEY, &2u32.encode()[..]), (AUTHORITY_SET_KEY, &[0xff, 0x01][..])],
+			&[],
+		)
+		.unwrap();
+	assert!(
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).is_err()
+	);
+	assert_eq!(load_decode::<_, u32>(&client, VERSION_KEY).unwrap(), Some(2));
+
+	// Legacy v0 DB with raw [0x82; 32] key migrates cleanly and sets VERSION_KEY = 3.
+	let client = MemoryAux::default();
+	let mut v0_raw = codec::Compact(1u32).encode();
+	v0_raw.extend([0x82; 32]);
+	v0_raw.extend(5u64.encode());
+	v0_raw.extend(2u64.encode()); // set_id
+	v0_raw.extend(codec::Compact(0u32).encode()); // pending_changes
+	client.insert_aux(&[(AUTHORITY_SET_KEY, v0_raw.as_slice())], &[]).unwrap();
+	let loaded =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	assert_eq!(load_decode::<_, u32>(&client, VERSION_KEY).unwrap(), Some(3));
+	assert_eq!(
+		loaded.authority_set.inner().current_authorities,
+		vec![(AuthorityId::Legacy([0x82; 32]), 5)]
+	);
+
+	// Legacy v2 DB with raw [0x82; 32] key and legacy SET_STATE_KEY migrates atomically.
+	let client = MemoryAux::default();
+	let mut v2_raw = codec::Compact(1u32).encode();
+	v2_raw.extend([0x82; 32]);
+	v2_raw.extend(7u64.encode());
+	v2_raw.extend(4u64.encode()); // set_id
+	v2_raw.extend(ForkTree::<H256, u64, PendingChange<H256, u64>>::new().encode());
+	v2_raw.extend(codec::Compact(0u32).encode()); // pending_forced_changes
+	client
+		.insert_aux(
+			&[(VERSION_KEY, &2u32.encode()[..]), (AUTHORITY_SET_KEY, v2_raw.as_slice())],
+			&[],
+		)
+		.unwrap();
+	let loaded =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	assert_eq!(load_decode::<_, u32>(&client, VERSION_KEY).unwrap(), Some(3));
+	assert_eq!(
+		loaded.authority_set.inner().current_authorities,
+		vec![(AuthorityId::Legacy([0x82; 32]), 7)]
 	);
 }

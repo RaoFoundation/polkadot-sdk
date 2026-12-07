@@ -10,8 +10,8 @@ use sp_core::{
 use sp_keystore::{Keystore, KeystorePtr};
 use std::{fmt::Debug, hash::Hash};
 use subtensor_pq_consensus::{
-	slh_dsa::{Public, CRYPTO_ID},
-	ConsensusSchemeId, PqAuthorityId, PqConsensusScheme, AURA_CONTEXT, PQ_CRYPTO_ID,
+	slh_dsa::Public, ConsensusSchemeId, PqAuthorityId, PqConsensusScheme, AURA_CONTEXT,
+	PQ_CRYPTO_ID,
 };
 
 const LEGACY_SEAL_LEN: usize = 64;
@@ -51,11 +51,11 @@ pub trait AuraConsensusPair: Send + Sync + Sized + 'static {
 		keystore: &KeystorePtr,
 	) -> Result<Self::Signature, String>;
 
-	/// Select the seal scheme for the authority installed by the parent state.
+	/// Select the seal scheme for `public` at `slot` given the PQ activation boundary `from_slot`.
 	///
-	/// The historical activation boundary distinguishes legacy seals from PQ seals;
-	/// it does not delay an already-installed PQ authority set.
-	fn scheme(public: &Self::Public, from_slot: Option<Slot>, slot: Slot) -> AuraScheme;
+	/// Returns `None` when `public` does not match the active phase (e.g., a PQ key before
+	/// `from_slot` or a legacy key at or after `from_slot`).
+	fn scheme(public: &Self::Public, from_slot: Option<Slot>, slot: Slot) -> Option<AuraScheme>;
 
 	/// Verify a seal using the selected scheme and expected authority.
 	fn verify_scheme(
@@ -112,8 +112,8 @@ where
 			.map_err(|_| "Aura keystore returned a non-canonical seal length".into())
 	}
 
-	fn scheme(_public: &Self::Public, _from_slot: Option<Slot>, _slot: Slot) -> AuraScheme {
-		AuraScheme::Legacy
+	fn scheme(_public: &Self::Public, _from_slot: Option<Slot>, _slot: Slot) -> Option<AuraScheme> {
+		Some(AuraScheme::Legacy)
 	}
 
 	fn verify_scheme(
@@ -149,17 +149,20 @@ impl AuraScheme {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct AuraSeal(Vec<u8>);
 
+fn is_valid_seal_slice(bytes: &[u8]) -> bool {
+	bytes.len() == LEGACY_SEAL_LEN ||
+		bytes
+			.first()
+			.copied()
+			.and_then(pq_scheme)
+			.is_some_and(|scheme| bytes.len() == 1 + scheme.signature_len())
+}
+
 impl TryFrom<Vec<u8>> for AuraSeal {
 	type Error = ();
 
 	fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-		let valid = bytes.len() == LEGACY_SEAL_LEN ||
-			bytes
-				.first()
-				.copied()
-				.and_then(pq_scheme)
-				.is_some_and(|scheme| bytes.len() == 1 + scheme.signature_len());
-		valid.then_some(Self(bytes)).ok_or(())
+		is_valid_seal_slice(&bytes).then_some(Self(bytes)).ok_or(())
 	}
 }
 
@@ -199,13 +202,35 @@ impl Encode for AuraSeal {
 
 impl Decode for AuraSeal {
 	fn decode<I: codec::Input>(input: &mut I) -> Result<Self, codec::Error> {
-		let mut bytes = Vec::new();
+		const ERR: &str = "Aura seal has an unknown scheme or non-canonical length";
+		if let Some(remaining) = input.remaining_len()? {
+			if remaining == 0 || remaining > MAX_SEAL_LEN {
+				return Err(ERR.into());
+			}
+			let first = input.read_byte()?;
+			let expected_valid = remaining == LEGACY_SEAL_LEN ||
+				pq_scheme(first).is_some_and(|scheme| remaining == 1 + scheme.signature_len());
+			if !expected_valid {
+				return Err(ERR.into());
+			}
+			let mut bytes = vec![0u8; remaining];
+			bytes[0] = first;
+			input.read(&mut bytes[1..])?;
+			return Ok(Self(bytes));
+		}
+
+		let first = input.read_byte().map_err(|_| codec::Error::from(ERR))?;
+		let max_len = pq_scheme(first)
+			.map_or(LEGACY_SEAL_LEN, |scheme| LEGACY_SEAL_LEN.max(1 + scheme.signature_len()));
+		let mut bytes = Vec::with_capacity(max_len);
+		bytes.push(first);
 		while let Ok(byte) = input.read_byte() {
+			if bytes.len() >= max_len {
+				return Err(ERR.into());
+			}
 			bytes.push(byte);
 		}
-		bytes
-			.try_into()
-			.map_err(|_| "Aura seal has an unknown scheme or non-canonical length".into())
+		bytes.try_into().map_err(|_| ERR.into())
 	}
 }
 
@@ -225,7 +250,7 @@ impl TryFrom<&[u8]> for AuraSeal {
 	type Error = ();
 
 	fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-		bytes.to_vec().try_into()
+		is_valid_seal_slice(bytes).then(|| Self(bytes.to_vec())).ok_or(())
 	}
 }
 
@@ -320,12 +345,13 @@ impl AuraConsensusPair for PqAuraPair {
 	) -> Result<Self::Signature, String> {
 		let crypto_id = match scheme {
 			AuraScheme::Legacy => sr25519::CRYPTO_ID,
-			AuraScheme::Pq(ConsensusSchemeId::SlhDsaShake128s) => CRYPTO_ID,
 			AuraScheme::Pq(_) => PQ_CRYPTO_ID,
 		};
 		let public_key = match scheme {
 			AuraScheme::Legacy => public.legacy_bytes().map(|public| public.to_vec()),
-			AuraScheme::Pq(_) => Some(public.to_raw_vec()),
+			AuraScheme::Pq(expected) if public.scheme() == Some(expected) =>
+				Some(public.to_raw_vec()),
+			AuraScheme::Pq(_) => None,
 		}
 		.ok_or_else(|| "Aura authority and seal scheme do not match".to_owned())?;
 		let bytes = Keystore::sign_with(
@@ -345,8 +371,13 @@ impl AuraConsensusPair for PqAuraPair {
 			.ok_or_else(|| "Aura keystore returned a non-canonical seal length".into())
 	}
 
-	fn scheme(public: &Self::Public, _from_slot: Option<Slot>, _slot: Slot) -> AuraScheme {
-		public.scheme().map_or(AuraScheme::Legacy, AuraScheme::Pq)
+	fn scheme(public: &Self::Public, from_slot: Option<Slot>, slot: Slot) -> Option<AuraScheme> {
+		let pq_active = from_slot.is_some_and(|from| slot >= from);
+		match (public.scheme(), pq_active) {
+			(None, false) => Some(AuraScheme::Legacy),
+			(Some(scheme), true) => Some(AuraScheme::Pq(scheme)),
+			_ => None,
+		}
 	}
 
 	fn verify_scheme(

@@ -214,3 +214,47 @@ fn legacy_outgoing_global_gossip_matches_v498_exactly() {
 	);
 	assert_ne!(pq_set.encode(), legacy_commit());
 }
+
+#[test]
+fn legacy_live_vote_roundtrips_with_colliding_id_and_reserved_sig_prefix() {
+	let mut sig = [0x33u8; 64];
+	sig[0] = 0xff;
+	sig[1] = 0xff;
+	sig[2] = 0x01;
+	let id = [0x82u8; 32];
+	let msg = crate::Message::<Header>::Precommit(crate::Precommit::<Header>::new(
+		H256::from([9; 32]),
+		44,
+	));
+	let mut raw = Vec::new();
+	0u8.encode_to(&mut raw);
+	Round(3).encode_to(&mut raw);
+	SetId(0).encode_to(&mut raw);
+	msg.encode_to(&mut raw);
+	sig.encode_to(&mut raw);
+	id.encode_to(&mut raw);
+
+	let activation = PqGrandpaActivation::Legacy(Some(1));
+	let decoded = GossipMessage::<Block>::decode_with_legacy(&raw, activation).unwrap();
+	let GossipMessage::Vote(ref vote) = decoded else {
+		panic!("expected Vote");
+	};
+	assert_eq!(vote.round, Round(3));
+	assert_eq!(vote.set_id, SetId(0));
+	assert_eq!(vote.message.id, AuthorityId::Legacy(id));
+	assert_eq!(vote.message.signature, sp_core::ed25519::Signature::from_raw(sig).into());
+	// Outgoing pre-PQ Vote matches v498 wire bytes exactly (#64).
+	assert_eq!(decoded.encode_with_legacy(activation).unwrap(), raw);
+	// Canonical encoding also roundtrips cleanly with escaped [0xff, 0xff] sig (#12).
+	let canonical = decoded.encode();
+	assert_ne!(canonical, raw);
+	assert_eq!(
+		GossipMessage::<Block>::decode_with_legacy(&canonical, activation)
+			.unwrap()
+			.encode(),
+		canonical
+	);
+	// PQ set rejects legacy raw Vote decoding.
+	assert!(GossipMessage::<Block>::decode_with_legacy(&raw, PqGrandpaActivation::Legacy(Some(0)))
+		.is_err());
+}

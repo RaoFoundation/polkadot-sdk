@@ -117,3 +117,45 @@ fn pallet_always_rejects_decreasing_slot() {
 		Aura::on_initialize(43);
 	});
 }
+
+#[test]
+fn scheduled_authorities_wait_for_activation_slot_and_enact_on_boundary() {
+	build_ext_and_execute_test(vec![0, 1], || {
+		let old = pallet::Authorities::<Test>::get();
+		let new: frame_support::BoundedVec<_, <Test as pallet::Config>::MaxAuthorities> =
+			vec![old[1].clone(), old[0].clone()].try_into().unwrap();
+		assert!(Aura::schedule_authorities_change(Slot::from(10), new.clone()));
+		assert_eq!(Aura::authorities_for_slot(Slot::from(9)), old);
+		assert_eq!(Aura::authorities_for_slot(Slot::from(10)), new);
+
+		// Last old slot (9) keeps the old authorities active.
+		let pre_digest =
+			Digest { logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(9).encode())] };
+		System::initialize(&1, &System::parent_hash(), &pre_digest);
+		Aura::on_initialize(1);
+		assert_eq!(pallet::Authorities::<Test>::get(), old);
+		assert!(Aura::pending_authorities().is_some());
+		System::finalize();
+
+		// First new slot (10) enacts the scheduled authorities and clears pending.
+		let pre_digest =
+			Digest { logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(10).encode())] };
+		System::initialize(&2, &System::parent_hash(), &pre_digest);
+		Aura::on_initialize(2);
+		assert_eq!(pallet::Authorities::<Test>::get(), new);
+		assert!(Aura::pending_authorities().is_none());
+	});
+}
+
+#[test]
+fn empty_authorities_do_not_panic_on_initialize_or_find_author() {
+	use frame_support::traits::FindAuthor;
+	build_ext_and_execute_test(vec![], || {
+		let slot_bytes = Slot::from(1).encode();
+		let pre_digest =
+			Digest { logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, slot_bytes.clone())] };
+		System::initialize(&1, &System::parent_hash(), &pre_digest);
+		Aura::on_initialize(1);
+		assert_eq!(Aura::find_author(vec![(AURA_ENGINE_ID, slot_bytes.as_slice())]), None);
+	});
+}

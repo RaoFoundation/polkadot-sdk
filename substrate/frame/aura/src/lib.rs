@@ -148,20 +148,29 @@ pub mod pallet {
 
 				CurrentSlot::<T>::put(new_slot);
 
-				if let Some(n_authorities) = <Authorities<T>>::decode_len() {
+				let mut extra_writes = 0u64;
+				if let Some((activate_at, next)) = PendingAuthorities::<T>::get() {
+					if new_slot >= activate_at {
+						PendingAuthorities::<T>::kill();
+						Self::change_authorities(next);
+						extra_writes = 2;
+					}
+				}
+
+				if let Some(n_authorities) = <Authorities<T>>::decode_len().filter(|&n| n > 0) {
 					let authority_index = *new_slot % n_authorities as u64;
 					if T::DisabledValidators::is_disabled(authority_index as u32) {
 						panic!(
-                            "Validator with index {:?} is disabled and should not be attempting to author blocks.",
-                            authority_index,
-                        );
+							"Validator with index {:?} is disabled and should not be attempting to author blocks.",
+							authority_index,
+						);
 					}
 				}
 
 				// TODO [#3398] Generate offence report for all authorities that skipped their
 				// slots.
 
-				T::DbWeight::get().reads_writes(2, 1)
+				T::DbWeight::get().reads_writes(3, 1u64.saturating_add(extra_writes))
 			} else {
 				T::DbWeight::get().reads(1)
 			}
@@ -177,6 +186,11 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type Authorities<T: Config> =
 		StorageValue<_, BoundedVec<T::AuthorityId, T::MaxAuthorities>, ValueQuery>;
+
+	/// Scheduled authority set waiting to activate at or after the given slot.
+	#[pallet::storage]
+	pub type PendingAuthorities<T: Config> =
+		StorageValue<_, (Slot, BoundedVec<T::AuthorityId, T::MaxAuthorities>), OptionQuery>;
 
 	/// The current slot of this block.
 	///
@@ -219,6 +233,41 @@ impl<T: Config> Pallet<T> {
 			ConsensusLog::AuthoritiesChange(new.into_inner()).encode(),
 		);
 		<frame_system::Pallet<T>>::deposit_log(log);
+	}
+
+	/// Schedule an authority set change to take effect at or after `activate_at`.
+	///
+	/// Returns `false` if `new` is empty.
+	pub fn schedule_authorities_change(
+		activate_at: Slot,
+		new: BoundedVec<T::AuthorityId, T::MaxAuthorities>,
+	) -> bool {
+		if new.is_empty() {
+			log::warn!(target: LOG_TARGET, "Ignoring empty scheduled authority change.");
+			return false;
+		}
+		PendingAuthorities::<T>::put((activate_at, new));
+		true
+	}
+
+	/// Cancel any scheduled authority set change that has not yet been enacted.
+	pub fn cancel_scheduled_authorities_change() {
+		PendingAuthorities::<T>::kill();
+	}
+
+	/// Return the scheduled authority change `(activate_at, authorities)`, if any.
+	pub fn pending_authorities() -> Option<(Slot, BoundedVec<T::AuthorityId, T::MaxAuthorities>)> {
+		PendingAuthorities::<T>::get()
+	}
+
+	/// Return the effective authorities for `slot`, accounting for any scheduled change.
+	pub fn authorities_for_slot(slot: Slot) -> BoundedVec<T::AuthorityId, T::MaxAuthorities> {
+		if let Some((activate_at, next)) = PendingAuthorities::<T>::get() {
+			if slot >= activate_at {
+				return next;
+			}
+		}
+		Authorities::<T>::get()
 	}
 
 	/// Initial authorities.
@@ -353,7 +402,11 @@ impl<T: Config> FindAuthor<u32> for Pallet<T> {
 		for (id, mut data) in digests.into_iter() {
 			if id == AURA_ENGINE_ID {
 				let slot = Slot::decode(&mut data).ok()?;
-				let author_index = *slot % Self::authorities_len() as u64;
+				let authorities_len = Self::authorities_len();
+				if authorities_len == 0 {
+					return None;
+				}
+				let author_index = *slot % authorities_len as u64;
 				return Some(author_index as u32);
 			}
 		}

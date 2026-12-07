@@ -18,10 +18,9 @@
 //! Utilities for generating and verifying GRANDPA warp sync proofs.
 
 use codec::{Decode, DecodeAll, Encode};
-use sp_api::{ApiExt, ProvideRuntimeApi};
 
 use crate::{
-	best_justification, find_scheduled_change, import::find_legacy_change, AuthoritySetChanges,
+	best_justification, import::find_scheduled_change_stateless, AuthoritySetChanges,
 	AuthoritySetHardFork, BlockNumberOps, GrandpaJustification, SharedAuthoritySet,
 };
 use sc_client_api::Backend as ClientBackend;
@@ -32,7 +31,7 @@ use sp_consensus_grandpa::{
 };
 use sp_runtime::{
 	generic::BlockId,
-	traits::{Block as BlockT, Header as HeaderT, NumberFor, One},
+	traits::{Block as BlockT, Header as HeaderT, NumberFor, One, Zero},
 };
 
 use std::{collections::HashMap, sync::Arc};
@@ -83,37 +82,42 @@ pub struct WarpSyncProof<Block: BlockT> {
 #[path = "legacy_warp_proof_tests.rs"]
 mod legacy_warp_proof_tests;
 
+fn classify_authorities(authorities: &AuthorityList) -> Result<bool, Error> {
+	if authorities.is_empty() {
+		return Err(Error::InvalidProof("Empty authority set".to_owned()));
+	}
+	let mut saw_legacy = false;
+	let mut saw_pq = false;
+	for (id, _) in authorities {
+		match id {
+			sp_consensus_grandpa::AuthorityId::Legacy(_) => saw_legacy = true,
+			sp_consensus_grandpa::AuthorityId::Pq { .. } => saw_pq = true,
+		}
+	}
+	if saw_legacy && saw_pq {
+		return Err(Error::InvalidProof("Mixed legacy and post-quantum authority set".to_owned()));
+	}
+	Ok(saw_pq)
+}
+
 impl<Block: BlockT> WarpSyncProof<Block> {
 	fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
 		if let Ok(proof) = Self::decode_all(&mut &bytes[..]) {
-			return Ok(proof)
+			return Ok(proof);
 		}
-		#[derive(Decode)]
-		struct LegacyWarpSyncFragment<Block: BlockT> {
-			header: Block::Header,
-			justification: Vec<u8>,
+		let mut input = bytes;
+		let count = codec::Compact::<u32>::decode(&mut input)?.0 as usize;
+		let mut proofs = Vec::with_capacity(count.min(64));
+		for _ in 0..count {
+			let header = Block::Header::decode(&mut input)?;
+			let justification = GrandpaJustification::<Block>::decode_legacy_from(&mut input)?;
+			proofs.push(WarpSyncFragment { header, justification });
 		}
-		#[derive(Decode)]
-		struct LegacyWarpSyncProof<Block: BlockT> {
-			proofs: Vec<LegacyWarpSyncFragment<Block>>,
-			is_finished: bool,
+		let is_finished = bool::decode(&mut input)?;
+		if !input.is_empty() {
+			return Err("trailing bytes after legacy warp sync proof".into());
 		}
-		let legacy = LegacyWarpSyncProof::<Block>::decode_all(&mut &bytes[..])?;
-		Ok(Self {
-			proofs: legacy
-				.proofs
-				.into_iter()
-				.map(|fragment| {
-					Ok(WarpSyncFragment {
-						header: fragment.header,
-						justification: GrandpaJustification::<Block>::decode_with_legacy(
-							&fragment.justification,
-						)?,
-					})
-				})
-				.collect::<Result<Vec<_>, codec::Error>>()?,
-			is_finished: legacy.is_finished,
-		})
+		Ok(Self { proofs, is_finished })
 	}
 
 	fn push_fragment<Blockchain>(
@@ -152,7 +156,6 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 		begin: Block::Hash,
 		set_changes: &AuthoritySetChanges<NumberFor<Block>>,
 		hard_forks: &HardForks<Block>,
-		legacy: impl Fn(Block::Hash) -> Result<bool, Error>,
 	) -> Result<WarpSyncProof<Block>, Error>
 	where
 		Backend: ClientBackend<Block>,
@@ -203,11 +206,8 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			latest_checkpoint
 		{
 			let header = blockchain.header(*hash)?.ok_or(Error::MissingData)?;
-			let has_scheduled_change = if legacy(*hash)? {
-				find_legacy_change::<NumberFor<Block>>(&header, false).is_some()
-			} else {
-				find_scheduled_change::<Block>(&header).is_some()
-			};
+			let has_scheduled_change = find_scheduled_change_stateless::<Block>(&header, true)
+				.is_some_and(|c| c.delay.is_zero());
 			let expected_set_id = if has_scheduled_change {
 				set_id.checked_add(1).ok_or(Error::MissingData)?
 			} else {
@@ -253,11 +253,8 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			// Recorded changes must contain the runtime signal that hands authority to the next
 			// set. Configured hard-fork checkpoints are emitted separately above and need no such
 			// signal.
-			let has_scheduled_change = if legacy(hash)? {
-				find_legacy_change::<NumberFor<Block>>(&header, false).is_some()
-			} else {
-				find_scheduled_change::<Block>(&header).is_some()
-			};
+			let has_scheduled_change = find_scheduled_change_stateless::<Block>(&header, true)
+				.is_some_and(|c| c.delay.is_zero());
 			if !has_scheduled_change {
 				// if it doesn't contain a signal for standard change then the set must have changed
 				// through a forced changed, in which case we stop collecting proofs as the chain of
@@ -320,13 +317,13 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 		set_id: SetId,
 		authorities: AuthorityList,
 		hard_forks: &HardForks<Block>,
-		legacy: impl Fn(&Block::Header) -> Result<bool, Error>,
 	) -> Result<(SetId, AuthorityList), Error>
 	where
 		NumberFor<Block>: BlockNumberOps,
 	{
 		let mut current_set_id = set_id;
 		let mut current_authorities = authorities;
+		let mut pq_activated = classify_authorities(&current_authorities)?;
 
 		for (fragment_num, proof) in self.proofs.iter().enumerate() {
 			let hash = proof.header.hash();
@@ -335,6 +332,13 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			let is_checkpoint = if let Some((set_id, list)) =
 				hard_forks.get_hard_forked_authorities(&(hash, number))
 			{
+				let checkpoint_is_pq = classify_authorities(&list)?;
+				if pq_activated && !checkpoint_is_pq {
+					return Err(Error::InvalidProof(
+						"Post-quantum authority set cannot downgrade to legacy".to_owned(),
+					));
+				}
+				pq_activated = checkpoint_is_pq;
 				current_set_id = set_id;
 				current_authorities = list.clone();
 				true
@@ -345,9 +349,10 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 				false
 			};
 			{
+				let activation = pq_activated.then_some(current_set_id);
 				proof
 					.justification
-					.verify(current_set_id, &current_authorities)
+					.verify_with_activation(current_set_id, &current_authorities, activation)
 					.map_err(|err| Error::InvalidProof(err.to_string()))?;
 
 				if proof.justification.target().1 != hash {
@@ -356,12 +361,21 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 					))
 				}
 
-				if let Some(scheduled_change) = if legacy(&proof.header)? {
-					find_legacy_change::<NumberFor<Block>>(&proof.header, false)
-						.map(|(_, change)| change)
-				} else {
-					find_scheduled_change::<Block>(&proof.header)
-				} {
+				if let Some(scheduled_change) =
+					find_scheduled_change_stateless::<Block>(&proof.header, !pq_activated)
+				{
+					if !scheduled_change.delay.is_zero() {
+						return Err(Error::InvalidProof(
+							"Warp proof authority set change must have zero delay".to_owned(),
+						));
+					}
+					let next_is_pq = classify_authorities(&scheduled_change.next_authorities)?;
+					if pq_activated && !next_is_pq {
+						return Err(Error::InvalidProof(
+							"Post-quantum authority set cannot downgrade to legacy".to_owned(),
+						));
+					}
+					pq_activated = next_is_pq;
 					current_authorities = scheduled_change.next_authorities;
 					current_set_id += 1;
 				} else if !is_checkpoint &&
@@ -387,7 +401,6 @@ where
 	backend: Arc<Backend>,
 	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
 	hard_forks: HardForks<Block>,
-	is_legacy: Option<Arc<dyn Fn(Block::Hash) -> Result<bool, Error> + Send + Sync>>,
 }
 
 /// Contains the data needed to verify a warp sync proof for hard forks
@@ -459,27 +472,7 @@ where
 		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
 		hard_forks: HardForks<Block>,
 	) -> Self {
-		NetworkProvider { backend, authority_set, hard_forks, is_legacy: None }
-	}
-
-	/// Use the historical block's runtime API availability to select authority decoding.
-	pub fn with_legacy_runtime_api<Client>(mut self, client: Arc<Client>) -> Self
-	where
-		Client: ProvideRuntimeApi<Block> + Send + Sync + 'static,
-		Client::Api: ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
-	{
-		self.is_legacy = Some(Arc::new(move |hash| {
-			match client
-				.runtime_api()
-				.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(hash)
-			{
-				Ok(has_api) => Ok(!has_api),
-				Err(error) => Err(Error::InvalidRequest(format!(
-					"Unable to determine GRANDPA authority codec at {hash:?}: {error:?}"
-				))),
-			}
-		}));
-		self
+		NetworkProvider { backend, authority_set, hard_forks }
 	}
 }
 
@@ -497,10 +490,6 @@ where
 			start,
 			&self.authority_set.authority_set_changes(),
 			&self.hard_forks,
-			|hash| match &self.is_legacy {
-				Some(is_legacy) => is_legacy(hash),
-				None => Ok(false),
-			},
 		)
 		.map_err(Box::new)?;
 		Ok(EncodedProof(proof.encode()))
@@ -520,12 +509,8 @@ where
 			.last()
 			.map(|p| p.header.clone())
 			.ok_or_else(|| "Empty proof".to_string())?;
-		let (next_set_id, next_authorities) = proof
-			.verify(set_id, authorities, &self.hard_forks, |header| match &self.is_legacy {
-				Some(is_legacy) => is_legacy(header.hash()),
-				None => Ok(false),
-			})
-			.map_err(Box::new)?;
+		let (next_set_id, next_authorities) =
+			proof.verify(set_id, authorities, &self.hard_forks).map_err(Box::new)?;
 		if proof.is_finished && self.hard_forks.authority_set_checkpoints().is_some() {
 			self.authority_set.set_warp_sync_authority_set(
 				last_header.hash(),
@@ -625,9 +610,7 @@ mod tests {
 			proof: &WarpSyncProof<Block>,
 			hard_forks: &HardForks<Block>,
 		) -> (SetId, AuthorityList) {
-			proof
-				.verify(0, self.genesis_authorities.clone(), hard_forks, |_header| Ok(false))
-				.unwrap()
+			proof.verify(0, self.genesis_authorities.clone(), hard_forks).unwrap()
 		}
 	}
 
@@ -777,7 +760,6 @@ mod tests {
 			chain.genesis_hash,
 			&authority_set_changes,
 			&hard_forks,
-			|_| Ok(false),
 		)
 		.unwrap();
 		let legacy_proof = warp_sync_proof.encode();
@@ -790,7 +772,6 @@ mod tests {
 			chain.genesis_hash,
 			&authority_set_changes,
 			&reinitialized_set_id,
-			|_| Ok(false),
 		)
 		.unwrap();
 		assert_eq!(reinitialized_proof.encode(), legacy_proof);
@@ -810,13 +791,16 @@ mod tests {
 			chain.genesis_hash,
 			&chain.authority_set_changes(),
 			&hard_forks,
-			|_| Ok(false),
 		)
 		.unwrap();
+		// Fresh genesis-only client with NO remote headers/state must verify cleanly (#3).
+		let fresh_builder = TestClientBuilder::new();
+		let fresh_backend = fresh_builder.backend();
+		let _fresh_client = fresh_builder.build();
 		let shared_authority_set: SharedAuthoritySet<BlockHash, u64> =
 			AuthoritySet::genesis(chain.genesis_authorities.clone()).unwrap().into();
 		let provider =
-			NetworkProvider::new(chain.backend, shared_authority_set.clone(), hard_forks);
+			NetworkProvider::new(fresh_backend, shared_authority_set.clone(), hard_forks);
 
 		let VerificationResult::Complete(set_id, authorities, header) = provider
 			.verify(&EncodedProof(proof.encode()), 0, chain.genesis_authorities)
@@ -842,7 +826,6 @@ mod tests {
 			chain.genesis_hash,
 			&chain.authority_set_changes(),
 			&hard_forks,
-			|_| Ok(false),
 		)
 		.unwrap();
 		let shared_authority_set: SharedAuthoritySet<BlockHash, u64> =
@@ -889,7 +872,6 @@ mod tests {
 			chain.genesis_hash,
 			&authority_set_changes,
 			&hard_forks,
-			|_| Ok(false),
 		)
 		.unwrap();
 		assert_eq!(*warp_sync_proof.proofs[0].header.number(), 50);
@@ -923,7 +905,6 @@ mod tests {
 			chain.genesis_hash,
 			&authority_set_changes,
 			&hard_forks,
-			|_| Ok(false),
 		)
 		.unwrap();
 		assert_eq!(*warp_sync_proof.proofs[0].header.number(), 55);
@@ -962,14 +943,139 @@ mod tests {
 		let hard_forks =
 			HardForks::new_hard_forked_authorities(vec![chain.offchain_checkpoint.hard_fork()]);
 		assert!(matches!(
-			WarpSyncProof::generate(
-				&*chain.backend,
-				chain.genesis_hash,
-				&changes,
-				&hard_forks,
-				|_| Ok(false),
-			),
+			WarpSyncProof::generate(&*chain.backend, chain.genesis_hash, &changes, &hard_forks,),
 			Err(Error::MissingData),
 		));
+	}
+
+	#[test]
+	fn warp_sync_verifies_legacy_to_pq_and_pq_to_pq_and_rejects_downgrade() {
+		use sp_consensus_grandpa::{
+			localized_payload, AuthorityId, AuthoritySignature, ConsensusLog, ScheduledChange,
+			GRANDPA_ENGINE_ID,
+		};
+		use sp_runtime::{Digest, DigestItem};
+		use substrate_test_runtime_client::runtime::Header;
+		use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature, GRANDPA_CONTEXT};
+
+		let legacy_signer = Ed25519Keyring::Alice;
+		let legacy_auths: AuthorityList = vec![(legacy_signer.public().into(), 1)];
+
+		let pq_seed1 = [11u8; 32];
+		let pq_id1 = AuthorityId::new(
+			ConsensusSchemeId::MlDsa44,
+			ConsensusSchemeId::MlDsa44.public_from_seed(&pq_seed1).unwrap(),
+		)
+		.unwrap();
+		let pq_auths1: AuthorityList = vec![(pq_id1.clone(), 1)];
+
+		let pq_seed2 = [22u8; 32];
+		let pq_id2 = AuthorityId::new(
+			ConsensusSchemeId::MlDsa65,
+			ConsensusSchemeId::MlDsa65.public_from_seed(&pq_seed2).unwrap(),
+		)
+		.unwrap();
+		let pq_auths2: AuthorityList = vec![(pq_id2.clone(), 1)];
+
+		let make_header = |number: u64, next: Option<AuthorityList>| {
+			let mut digest = Digest::default();
+			if let Some(next_authorities) = next {
+				digest.push(DigestItem::Consensus(
+					GRANDPA_ENGINE_ID,
+					ConsensusLog::<u64>::ScheduledChange(ScheduledChange {
+						next_authorities,
+						delay: 0,
+					})
+					.encode(),
+				));
+			}
+			Header::new(number, Default::default(), Default::default(), Default::default(), digest)
+		};
+
+		let sign_legacy = |header: &Header, set_id: SetId| -> GrandpaJustification<Block> {
+			let precommit = finality_grandpa::Precommit::new(header.hash(), *header.number());
+			let msg = finality_grandpa::Message::Precommit(precommit.clone());
+			let payload = localized_payload(1, set_id, &msg);
+			let sig = legacy_signer.sign(&payload);
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: header.hash(),
+					target_number: *header.number(),
+					precommits: vec![finality_grandpa::SignedPrecommit {
+						precommit,
+						signature: sig.into(),
+						id: legacy_signer.public().into(),
+					}],
+				},
+				votes_ancestries: vec![],
+			}
+			.into()
+		};
+
+		let sign_pq = |header: &Header,
+		               set_id: SetId,
+		               scheme: ConsensusSchemeId,
+		               seed: &[u8],
+		               id: &AuthorityId|
+		 -> GrandpaJustification<Block> {
+			let precommit = finality_grandpa::Precommit::new(header.hash(), *header.number());
+			let msg = finality_grandpa::Message::Precommit(precommit.clone());
+			let payload = localized_payload(1, set_id, &msg);
+			let sig = scheme.sign(seed, &payload, GRANDPA_CONTEXT, None).unwrap();
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: header.hash(),
+					target_number: *header.number(),
+					precommits: vec![finality_grandpa::SignedPrecommit {
+						precommit,
+						signature: AuthoritySignature::Ml(
+							PqAuthoritySignature::new(scheme, sig).unwrap(),
+						),
+						id: id.clone(),
+					}],
+				},
+				votes_ancestries: vec![],
+			}
+			.into()
+		};
+
+		// Fragment 1: Legacy (set 0) hands off to PQ1 (ML-DSA-44).
+		let h1 = make_header(10, Some(pq_auths1.clone()));
+		let j1 = sign_legacy(&h1, 0);
+		// Fragment 2: PQ1 (set 1) hands off to PQ2 (ML-DSA-65).
+		let h2 = make_header(20, Some(pq_auths2.clone()));
+		let j2 = sign_pq(&h2, 1, ConsensusSchemeId::MlDsa44, &pq_seed1, &pq_id1);
+		// Fragment 3: PQ2 (set 2) finalizes tip without change digest.
+		let h3 = make_header(30, None);
+		let j3 = sign_pq(&h3, 2, ConsensusSchemeId::MlDsa65, &pq_seed2, &pq_id2);
+
+		let hard_forks = HardForks::new_hard_forked_authorities(vec![]);
+		let proof = WarpSyncProof::<Block> {
+			proofs: vec![
+				super::WarpSyncFragment { header: h1.clone(), justification: j1.clone() },
+				super::WarpSyncFragment { header: h2.clone(), justification: j2.clone() },
+				super::WarpSyncFragment { header: h3, justification: j3 },
+			],
+			is_finished: true,
+		};
+		let (final_set, final_auths) = proof
+			.verify(0, legacy_auths.clone(), &hard_forks)
+			.expect("legacy->PQ->PQ verifies");
+		assert_eq!(final_set, 2);
+		assert_eq!(final_auths, pq_auths2);
+
+		// PQ -> Legacy downgrade must be rejected (#5).
+		let h_downgrade = make_header(25, Some(legacy_auths.clone()));
+		let j_downgrade = sign_pq(&h_downgrade, 1, ConsensusSchemeId::MlDsa44, &pq_seed1, &pq_id1);
+		let downgrade_proof = WarpSyncProof::<Block> {
+			proofs: vec![
+				super::WarpSyncFragment { header: h1, justification: j1 },
+				super::WarpSyncFragment { header: h_downgrade, justification: j_downgrade },
+			],
+			is_finished: true,
+		};
+		assert!(downgrade_proof.verify(0, legacy_auths, &hard_forks).is_err());
 	}
 }

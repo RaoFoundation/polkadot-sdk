@@ -135,12 +135,16 @@ fn ml_schemes_verify_with_explicit_scheme_and_mixed_authorities() {
 		let public = PqAuthorityId::new(scheme, scheme.public_from_seed(&seed).unwrap()).unwrap();
 		let signature = scheme.sign(&seed, b"header", AURA_CONTEXT, None).unwrap();
 		assert_eq!(signature.len(), scheme.signature_len());
-		assert_eq!(public.size_hint(), 1 + scheme.public_len());
-		let decoded = PqAuthorityId::decode(&mut public.encode().as_slice()).unwrap();
+		let encoded = public.encode();
+		assert!(encoded.len() <= PqAuthorityId::max_encoded_len());
+		assert_eq!(encoded[0], 1);
+		assert_eq!(encoded[1], scheme as u8);
+		let decoded = PqAuthorityId::decode(&mut encoded.as_slice()).unwrap();
 		assert_eq!(decoded, public);
+		assert_eq!(public.keystore_public_bytes().as_ref(), encoded.as_slice());
 		let genesis = serde_json::to_vec(&public).unwrap();
 		assert_eq!(serde_json::from_slice::<PqAuthorityId>(&genesis).unwrap(), public);
-		let bytes = serde_json::to_value(public.encode()).unwrap();
+		let bytes = serde_json::to_value(encoded).unwrap();
 		assert_eq!(serde_json::from_value::<PqAuthorityId>(bytes).unwrap(), public);
 		assert!(scheme.verify(public.as_ref(), b"header", AURA_CONTEXT, &signature));
 		assert!(!scheme.verify(public.as_ref(), b"other", AURA_CONTEXT, &signature));
@@ -153,11 +157,35 @@ fn ml_schemes_verify_with_explicit_scheme_and_mixed_authorities() {
 			);
 		}
 	}
+	assert_eq!(
+		PqAuthorityId::new(ConsensusSchemeId::MlDsa87, vec![0; MlDsa87::PUBLIC_LEN])
+			.unwrap()
+			.encode()
+			.len(),
+		PqAuthorityId::max_encoded_len()
+	);
 	let legacy = PqAuthorityId::Legacy([7; 32]);
 	assert_eq!(PqAuthorityId::from(sp_core::ed25519::Public::from_raw([7; 32])), legacy);
 	assert_eq!(PqAuthorityId::from(sp_core::sr25519::Public::from_raw([7; 32])), legacy);
-	assert_eq!(legacy.encode(), [7; 32]);
-	assert_eq!(PqAuthorityId::decode(&mut [7; 32].as_slice()).unwrap(), legacy);
+	let expected_legacy = [vec![0u8], vec![7u8; 32]].concat();
+	assert_eq!(legacy.encode(), expected_legacy);
+	assert_eq!(legacy.keystore_public_bytes().as_ref(), &[7u8; 32]);
+	assert_eq!(PqAuthorityId::decode(&mut expected_legacy.as_slice()).unwrap(), legacy);
+	assert_eq!(PqAuthorityId::from_raw_vec(&[7; 32]).unwrap(), legacy);
+	assert_eq!(PqAuthorityId::try_from(&expected_legacy[..]).unwrap(), legacy);
+	// Trailing bytes must be rejected by TryFrom / from_raw_vec (#58).
+	let mut with_trailing = expected_legacy.clone();
+	with_trailing.push(0x99);
+	assert!(PqAuthorityId::try_from(with_trailing.as_slice()).is_err());
+	assert!(PqAuthorityId::from_raw_vec(&with_trailing).is_none());
+	// SLH 32-byte raw public key is distinct from Legacy in encoded/keystore form (#58).
+	let slh = PqAuthorityId::new(ConsensusSchemeId::SlhDsaShake128s, vec![7; 32]).unwrap();
+	assert_eq!(slh.raw_public_bytes(), &[7; 32]);
+	assert_ne!(slh.encoded_bytes(), legacy.encoded_bytes());
+	assert_eq!(PqAuthorityId::from_raw_vec(&slh.encoded_bytes()).unwrap(), slh);
+	// Reject wrong PQ length and invalid variant tags.
+	assert!(PqAuthorityId::decode(&mut [1u8, 2, 0].as_slice()).is_err());
+	assert!(PqAuthorityId::decode(&mut [2u8; 33].as_slice()).is_err());
 	let legacy_ss58 = sp_core::ed25519::Public::from_raw([7; 32]).to_ss58check();
 	assert_eq!(
 		serde_json::from_str::<PqAuthorityId>(&format!("\"{legacy_ss58}\"")).unwrap(),
@@ -170,6 +198,7 @@ fn ml_schemes_verify_with_explicit_scheme_and_mixed_authorities() {
 	for malformed in [
 		serde_json::json!("0x82"),
 		serde_json::json!("0x8200"),
+		serde_json::json!("0x010200"),
 		serde_json::json!("not-a-legacy-authority"),
 		serde_json::json!(vec![0x82, 0]),
 	] {

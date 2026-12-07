@@ -249,3 +249,183 @@ async fn ml_keystore_signing_runs_on_blocking_worker() {
 	assert!(verify(&legacy, AuraScheme::Legacy, b"hash", &public));
 	assert_eq!(sr25519::CRYPTO_ID.0, *b"sr25");
 }
+
+#[test]
+fn scheme_selection_enforces_activation_slot_boundary() {
+	use sc_consensus_aura::AuraConsensusPair;
+
+	let legacy = PqAuthorityId::Legacy([7; 32]);
+	let (pq, _) = authority(ConsensusSchemeId::MlDsa44);
+	// Before activation slot (slot 9 < 10): only legacy keys are valid.
+	assert_eq!(PqAuraPair::scheme(&legacy, Some(10.into()), 9.into()), Some(AuraScheme::Legacy));
+	assert_eq!(PqAuraPair::scheme(&pq, Some(10.into()), 9.into()), None);
+	// At and after activation slot (slot 10 >= 10): only PQ keys are valid.
+	assert_eq!(PqAuraPair::scheme(&legacy, Some(10.into()), 10.into()), None);
+	assert_eq!(
+		PqAuraPair::scheme(&pq, Some(10.into()), 10.into()),
+		Some(AuraScheme::Pq(ConsensusSchemeId::MlDsa44))
+	);
+	// Unscheduled: only legacy keys are valid.
+	assert_eq!(PqAuraPair::scheme(&legacy, None, 10.into()), Some(AuraScheme::Legacy));
+	assert_eq!(PqAuraPair::scheme(&pq, None, 10.into()), None);
+}
+
+#[test]
+fn slh_aura_seal_uses_unified_pq_crypto_id() {
+	use sc_consensus_aura::AuraConsensusPair;
+	use subtensor_pq_consensus::{derive_seed, PqConsensusScheme, SlhDsaShake128s};
+
+	let seed = derive_seed(&[21; 32]);
+	let public = PqAuthorityId::new(
+		ConsensusSchemeId::SlhDsaShake128s,
+		SlhDsaShake128s::public_from_seed(&seed).unwrap(),
+	)
+	.unwrap();
+
+	struct TestSlhKeystore {
+		seed: [u8; 48],
+		public: PqAuthorityId,
+		crypto_ids: Mutex<Vec<sp_core::crypto::CryptoTypeId>>,
+		inner: sp_keystore::testing::MemoryKeystore,
+	}
+	impl Keystore for TestSlhKeystore {
+		fn sign_with(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			crypto_id: sp_core::crypto::CryptoTypeId,
+			public: &[u8],
+			msg: &[u8],
+		) -> Result<Option<Vec<u8>>, sp_keystore::Error> {
+			self.crypto_ids.lock().expect("test mutex").push(crypto_id);
+			if crypto_id != PQ_CRYPTO_ID ||
+				public != self.public.to_raw_vec() ||
+				id != sp_application_crypto::key_types::AURA
+			{
+				return Ok(None);
+			}
+			Ok(SlhDsaShake128s::sign(&self.seed, msg, subtensor_pq_consensus::AURA_CONTEXT, None))
+		}
+		fn sr25519_public_keys(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+		) -> Vec<sp_core::sr25519::Public> {
+			self.inner.sr25519_public_keys(id)
+		}
+		fn sr25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::sr25519::Public, sp_keystore::Error> {
+			self.inner.sr25519_generate_new(id, seed)
+		}
+		fn sr25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::sr25519::Signature>, sp_keystore::Error> {
+			self.inner.sr25519_sign(id, public, msg)
+		}
+		fn sr25519_vrf_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			data: &sp_core::sr25519::vrf::VrfSignData,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfSignature>, sp_keystore::Error> {
+			self.inner.sr25519_vrf_sign(id, public, data)
+		}
+		fn sr25519_vrf_pre_output(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			input: &sp_core::sr25519::vrf::VrfInput,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfPreOutput>, sp_keystore::Error> {
+			self.inner.sr25519_vrf_pre_output(id, public, input)
+		}
+		fn ed25519_public_keys(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+		) -> Vec<sp_core::ed25519::Public> {
+			self.inner.ed25519_public_keys(id)
+		}
+		fn ed25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ed25519::Public, sp_keystore::Error> {
+			self.inner.ed25519_generate_new(id, seed)
+		}
+		fn ed25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ed25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ed25519::Signature>, sp_keystore::Error> {
+			self.inner.ed25519_sign(id, public, msg)
+		}
+		fn ecdsa_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::ecdsa::Public> {
+			self.inner.ecdsa_public_keys(id)
+		}
+		fn ecdsa_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ecdsa::Public, sp_keystore::Error> {
+			self.inner.ecdsa_generate_new(id, seed)
+		}
+		fn ecdsa_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.inner.ecdsa_sign(id, public, msg)
+		}
+		fn ecdsa_sign_prehashed(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8; 32],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.inner.ecdsa_sign_prehashed(id, public, msg)
+		}
+		fn insert(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			suri: &str,
+			public: &[u8],
+		) -> Result<(), ()> {
+			self.inner.insert(id, suri, public)
+		}
+		fn keys(&self, id: sp_core::crypto::KeyTypeId) -> Result<Vec<Vec<u8>>, sp_keystore::Error> {
+			self.inner.keys(id)
+		}
+		fn has_keys(&self, public_keys: &[(Vec<u8>, sp_core::crypto::KeyTypeId)]) -> bool {
+			public_keys.iter().all(|(p, id)| {
+				p.as_slice() == self.public.to_raw_vec() &&
+					*id == sp_application_crypto::key_types::AURA
+			})
+		}
+	}
+
+	let store = Arc::new(TestSlhKeystore {
+		seed,
+		public: public.clone(),
+		crypto_ids: Default::default(),
+		inner: Default::default(),
+	});
+	let scheme = PqAuraPair::scheme(&public, Some(10.into()), 10.into()).unwrap();
+	assert_eq!(scheme, AuraScheme::Pq(ConsensusSchemeId::SlhDsaShake128s));
+	let seal =
+		PqAuraPair::seal(b"slh-hash", scheme, &public, &(store.clone() as KeystorePtr)).unwrap();
+	assert_eq!(*store.crypto_ids.lock().expect("test mutex"), vec![PQ_CRYPTO_ID]);
+	assert!(verify(&seal, scheme, b"slh-hash", &public));
+}
+
+#[test]
+fn aura_seal_rejects_oversized_and_bad_length_inputs() {
+	assert!(AuraSeal::try_from([0u8; 63].as_slice()).is_err());
+	assert!(AuraSeal::try_from([0u8; 65].as_slice()).is_err());
+	assert!(AuraSeal::try_from(vec![2u8; 10_000].as_slice()).is_err());
+	assert!(AuraSeal::decode(&mut vec![2u8; 10_000].as_slice()).is_err());
+}

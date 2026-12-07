@@ -1223,8 +1223,10 @@ fn local_authority_id(
 		voters
 			.iter()
 			.find(|(p, _)| {
-				let has_keys = keystore
-					.has_keys(&[(p.to_raw_vec(), sp_application_crypto::key_types::GRANDPA)]);
+				let has_keys = keystore.has_keys(&[(
+					p.keystore_public_bytes().into_owned(),
+					sp_application_crypto::key_types::GRANDPA,
+				)]);
 				debug!(
 					target: LOG_TARGET,
 					"GRANDPA local key lookup: scheme {:?}, {} public bytes, available {}",

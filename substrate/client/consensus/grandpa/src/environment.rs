@@ -82,6 +82,84 @@ pub struct CompletedRound<Block: BlockT> {
 	pub votes: Vec<SignedMessage<Block::Header>>,
 }
 
+impl<Block: BlockT> CompletedRound<Block> {
+	pub(crate) fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
+		if let Ok(round) = Self::decode_all(&mut &bytes[..]) {
+			return Ok(round);
+		}
+		#[derive(Decode)]
+		struct LegacySignedMessage<Header: HeaderT> {
+			message: crate::Message<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Decode)]
+		struct LegacyCompletedRound<Block: BlockT> {
+			number: RoundNumber,
+			state: RoundState<Block::Hash, NumberFor<Block>>,
+			base: (Block::Hash, NumberFor<Block>),
+			votes: Vec<LegacySignedMessage<Block::Header>>,
+		}
+		let legacy = LegacyCompletedRound::<Block>::decode_all(&mut &bytes[..])?;
+		Ok(Self {
+			number: legacy.number,
+			state: legacy.state,
+			base: legacy.base,
+			votes: legacy
+				.votes
+				.into_iter()
+				.map(|vote| SignedMessage::<Block::Header> {
+					message: vote.message,
+					signature: sp_core::ed25519::Signature::from_raw(vote.signature).into(),
+					id: AuthorityId::Legacy(vote.id),
+				})
+				.collect(),
+		})
+	}
+
+	/// Encode for aux DB persistence, preserving raw 32-byte IDs and 64-byte signatures
+	/// while all votes are legacy so pre-501 binaries remain rollback-compatible (#63).
+	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+		#[derive(Encode)]
+		struct LegacySignedMessage<'a, Header: HeaderT> {
+			message: &'a crate::Message<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Encode)]
+		struct LegacyCompletedRound<'a, Block: BlockT> {
+			number: RoundNumber,
+			state: &'a RoundState<Block::Hash, NumberFor<Block>>,
+			base: &'a (Block::Hash, NumberFor<Block>),
+			votes: Vec<LegacySignedMessage<'a, Block::Header>>,
+		}
+		let mut votes: Vec<LegacySignedMessage<'_, Block::Header>> =
+			Vec::with_capacity(self.votes.len());
+		for vote in &self.votes {
+			let (Some(id), AuthoritySignature::Legacy(sig)) =
+				(vote.id.legacy_bytes(), &vote.signature)
+			else {
+				return self.encode();
+			};
+			let Ok(sig_bytes) = <[u8; 64]>::try_from(AsRef::<[u8]>::as_ref(sig)) else {
+				return self.encode();
+			};
+			votes.push(LegacySignedMessage::<Block::Header> {
+				message: &vote.message,
+				signature: sig_bytes,
+				id: *id,
+			});
+		}
+		LegacyCompletedRound::<Block> {
+			number: self.number,
+			state: &self.state,
+			base: &self.base,
+			votes,
+		}
+		.encode()
+	}
+}
+
 // Data about last completed rounds within a single voter set. Stores
 // NUM_LAST_COMPLETED_ROUNDS and always contains data about at least one round
 // (genesis).
@@ -236,39 +314,136 @@ pub enum VoterSetState<Block: BlockT> {
 
 impl<Block: BlockT> VoterSetState<Block> {
 	/// Decode persisted voter state, including a pre-501 current-round cache.
-	/// Old signed votes are replaced by opaque already-voted markers, preventing
-	/// duplicate votes after restart; authority sets and completed rounds are unchanged.
-	/// Exact unsigned legacy vote payloads are returned separately for replay.
-	pub(crate) fn decode_with_legacy(
-		bytes: &[u8],
-	) -> Result<(Self, BTreeMap<RoundNumber, Vote<Block::Header>>), codec::Error> {
+	/// Unsigned pre-501 live votes decode directly to `HasVoted::Yes` so replay and
+	/// subsequent round stages persist durably across restarts (#40, #62). Old
+	/// signature-bearing votes retain `HasVoted::LegacyYes` as a full-round barrier.
+	pub(crate) fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
 		if let Ok(state) = Self::decode_all(&mut &bytes[..]) {
-			return Ok((state, BTreeMap::new()));
+			return Ok(state);
 		}
+		// Try unsigned pre-501 format first (standard v3 layout; avoids misclassifying
+		// signature-less `Vote::Propose` as a signed `LegacyYes`), then signed legacy format.
 		let mut input = bytes;
-		let signed_result =
-			Self::decode_legacy_current_rounds(&mut input, true).and_then(|state| {
+		let unsigned_result =
+			Self::decode_legacy_current_rounds(&mut input, false).and_then(|state| {
 				if input.is_empty() {
 					Ok(state)
 				} else {
 					Err("trailing bytes after legacy GRANDPA voter state".into())
 				}
 			});
-		if let Ok((state, _)) = signed_result {
-			return Ok((state, BTreeMap::new()));
+		if let Ok(state) = unsigned_result {
+			return Ok(state);
 		}
 		let mut input = bytes;
-		let state = Self::decode_legacy_current_rounds(&mut input, false)?;
+		let state = Self::decode_legacy_current_rounds(&mut input, true)?;
 		if !input.is_empty() {
 			return Err("trailing bytes after legacy GRANDPA voter state".into());
 		}
 		Ok(state)
 	}
 
+	/// Encode for aux DB persistence, preserving raw 32-byte IDs and 64-byte signatures
+	/// while all records are legacy and free of `HasVoted::LegacyYes` (#63).
+	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+		#[derive(Encode)]
+		struct LegacySignedMessage<'a, Header: HeaderT> {
+			message: &'a crate::Message<Header>,
+			signature: [u8; 64],
+			id: [u8; 32],
+		}
+		#[derive(Encode)]
+		struct LegacyCompletedRound<'a, Block: BlockT> {
+			number: RoundNumber,
+			state: &'a RoundState<Block::Hash, NumberFor<Block>>,
+			base: &'a (Block::Hash, NumberFor<Block>),
+			votes: Vec<LegacySignedMessage<'a, Block::Header>>,
+		}
+		#[derive(Encode)]
+		struct LegacyCompletedRounds<'a, Block: BlockT> {
+			rounds: Vec<LegacyCompletedRound<'a, Block>>,
+			set_id: SetId,
+			voters: Vec<[u8; 32]>,
+		}
+
+		fn encode_legacy_completed_rounds<Block: BlockT>(
+			cr: &CompletedRounds<Block>,
+		) -> Option<Vec<u8>> {
+			let mut rounds: Vec<LegacyCompletedRound<'_, Block>> =
+				Vec::with_capacity(cr.rounds.len());
+			for round in &cr.rounds {
+				let mut votes: Vec<LegacySignedMessage<'_, Block::Header>> =
+					Vec::with_capacity(round.votes.len());
+				for vote in &round.votes {
+					let (Some(id), AuthoritySignature::Legacy(sig)) =
+						(vote.id.legacy_bytes(), &vote.signature)
+					else {
+						return None;
+					};
+					let sig_bytes = <[u8; 64]>::try_from(AsRef::<[u8]>::as_ref(sig)).ok()?;
+					votes.push(LegacySignedMessage::<Block::Header> {
+						message: &vote.message,
+						signature: sig_bytes,
+						id: *id,
+					});
+				}
+				rounds.push(LegacyCompletedRound::<Block> {
+					number: round.number,
+					state: &round.state,
+					base: &round.base,
+					votes,
+				});
+			}
+			let voters = cr
+				.voters
+				.iter()
+				.map(|id| id.legacy_bytes().copied())
+				.collect::<Option<Vec<_>>>()?;
+			Some(LegacyCompletedRounds::<Block> { rounds, set_id: cr.set_id, voters }.encode())
+		}
+
+		match self {
+			Self::Paused { completed_rounds } => {
+				let Some(encoded_cr) = encode_legacy_completed_rounds(completed_rounds) else {
+					return self.encode();
+				};
+				let mut out = Vec::with_capacity(1 + encoded_cr.len());
+				out.push(1u8);
+				out.extend_from_slice(&encoded_cr);
+				out
+			},
+			Self::Live { completed_rounds, current_rounds } => {
+				let Some(encoded_cr) = encode_legacy_completed_rounds(completed_rounds) else {
+					return self.encode();
+				};
+				let mut out = Vec::new();
+				out.push(0u8);
+				out.extend_from_slice(&encoded_cr);
+				codec::Compact(current_rounds.len() as u32).encode_to(&mut out);
+				for (round, has_voted) in current_rounds {
+					round.encode_to(&mut out);
+					match has_voted {
+						HasVoted::No => out.push(0u8),
+						HasVoted::Yes(id, vote) => {
+							let Some(raw_id) = id.legacy_bytes() else {
+								return self.encode();
+							};
+							out.push(1u8);
+							out.extend_from_slice(raw_id);
+							vote.encode_to(&mut out);
+						},
+						HasVoted::LegacyYes(_) => return self.encode(),
+					}
+				}
+				out
+			},
+		}
+	}
+
 	fn decode_legacy_current_rounds(
 		input: &mut &[u8],
 		signed_votes: bool,
-	) -> Result<(Self, BTreeMap<RoundNumber, Vote<Block::Header>>), codec::Error> {
+	) -> Result<Self, codec::Error> {
 		let variant = u8::decode(input)?;
 		let completed_rounds = CompletedRounds::decode_legacy(input)?;
 		match variant {
@@ -278,18 +453,14 @@ impl<Block: BlockT> VoterSetState<Block> {
 					return Err("not enough data for legacy GRANDPA current rounds".into());
 				}
 				let mut current_rounds = CurrentRounds::<Block>::new();
-				let mut legacy_votes = BTreeMap::new();
 				for _ in 0..count {
 					let round = RoundNumber::decode(input)?;
-					let (vote, replay) = decode_legacy_vote(input, signed_votes)?;
-					if let Some(replay) = replay {
-						legacy_votes.insert(round, replay);
-					}
+					let vote = decode_legacy_vote(input, signed_votes)?;
 					current_rounds.insert(round, vote);
 				}
-				Ok((Self::Live { completed_rounds, current_rounds }, legacy_votes))
+				Ok(Self::Live { completed_rounds, current_rounds })
 			},
-			1 => Ok((Self::Paused { completed_rounds }, BTreeMap::new())),
+			1 => Ok(Self::Paused { completed_rounds }),
 			_ => Err("invalid legacy voter set state variant".into()),
 		}
 	}
@@ -440,15 +611,17 @@ impl<Header: HeaderT> HasVoted<Header> {
 	}
 }
 
-/// Consume a vote in the exact pre-501 representation and retain an opaque
-/// already-voted marker. Exact unsigned payloads are returned separately so the
-/// normal outgoing sink can sign and replay them without permitting a new vote.
+/// Consume a vote in the exact pre-501 representation.
+///
+/// Unsigned pre-501 votes decode directly into `HasVoted::Yes` so replay and later
+/// stages in the same round persist durably across restarts (#40, #62). Signature-bearing
+/// legacy records decode into the opaque `HasVoted::LegacyYes` full-round barrier.
 pub(crate) fn decode_legacy_vote<Header: HeaderT>(
 	input: &mut &[u8],
 	signed_votes: bool,
-) -> Result<(HasVoted<Header>, Option<Vote<Header>>), codec::Error> {
+) -> Result<HasVoted<Header>, codec::Error> {
 	match u8::decode(input)? {
-		0 => return Ok((HasVoted::No, None)),
+		0 => return Ok(HasVoted::No),
 		1 => {},
 		_ => return Err("invalid legacy HasVoted variant".into()),
 	}
@@ -485,8 +658,12 @@ pub(crate) fn decode_legacy_vote<Header: HeaderT>(
 		},
 		_ => return Err("invalid legacy vote variant".into()),
 	};
-	let replay = (!signed_votes).then_some(vote);
-	Ok((HasVoted::LegacyYes(AuthorityId::Legacy(authority)), replay))
+	let id = AuthorityId::Legacy(authority);
+	if signed_votes {
+		Ok(HasVoted::LegacyYes(id))
+	} else {
+		Ok(HasVoted::Yes(id, vote))
+	}
 }
 
 /// A voter set state meant to be shared safely across multiple owners.
@@ -494,31 +671,17 @@ pub(crate) fn decode_legacy_vote<Header: HeaderT>(
 pub struct SharedVoterSetState<Block: BlockT> {
 	/// The inner shared `VoterSetState`.
 	inner: Arc<RwLock<VoterSetState<Block>>>,
-	/// Exact unsigned legacy payloads recovered from aux storage. These are used
-	/// only to replay an interrupted round, and never alter its persistent barrier.
-	legacy_votes: Arc<RwLock<BTreeMap<RoundNumber, Vote<Block::Header>>>>,
 	/// A tracker for the rounds that we are actively participating on (i.e. voting)
 	/// and the authority id under which we are doing it.
 	voting: Arc<RwLock<HashMap<RoundNumber, AuthorityId>>>,
 }
 
-impl<Block: BlockT> From<(VoterSetState<Block>, BTreeMap<RoundNumber, Vote<Block::Header>>)>
-	for SharedVoterSetState<Block>
-{
-	fn from(
-		(state, legacy_votes): (VoterSetState<Block>, BTreeMap<RoundNumber, Vote<Block::Header>>),
-	) -> Self {
-		SharedVoterSetState {
-			inner: Arc::new(RwLock::new(state)),
-			legacy_votes: Arc::new(RwLock::new(legacy_votes)),
-			voting: Arc::new(RwLock::new(HashMap::new())),
-		}
-	}
-}
-
 impl<Block: BlockT> From<VoterSetState<Block>> for SharedVoterSetState<Block> {
 	fn from(set_state: VoterSetState<Block>) -> Self {
-		(set_state, BTreeMap::new()).into()
+		SharedVoterSetState {
+			inner: Arc::new(RwLock::new(set_state)),
+			voting: Arc::new(RwLock::new(HashMap::new())),
+		}
 	}
 }
 
@@ -579,14 +742,7 @@ impl<Block: BlockT> SharedVoterSetState<Block> {
 					HasVoted::No
 				},
 			HasVoted::No => HasVoted::No,
-			// Live unsigned legacy records retain their exact payloads for replay.
-			// Signature-bearing records retain the opaque full-round barrier.
-			HasVoted::LegacyYes(id) => self
-				.legacy_votes
-				.read()
-				.get(&round)
-				.cloned()
-				.map_or(HasVoted::LegacyYes(id.clone()), |vote| HasVoted::Yes(id, vote)),
+			HasVoted::LegacyYes(id) => HasVoted::LegacyYes(id),
 		}
 	}
 
