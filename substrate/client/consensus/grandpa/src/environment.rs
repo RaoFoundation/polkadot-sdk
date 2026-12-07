@@ -1575,7 +1575,7 @@ where
 		notify_justification(justification_sender, || Ok(justification.clone()));
 
 		let persisted_justification = if justification_required {
-			Some((GRANDPA_ENGINE_ID, justification.encode()))
+			Some((GRANDPA_ENGINE_ID, justification.encode_wire()))
 		} else {
 			None
 		};

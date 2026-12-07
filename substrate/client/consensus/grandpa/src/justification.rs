@@ -86,20 +86,19 @@ fn decode_bounded_vec<T: Decode>(
 	if len > max_items || len.saturating_mul(core::mem::size_of::<T>()) > max_bytes {
 		return Err("justification vector exceeds bounded limit".into())
 	}
-	let mut items = Vec::with_capacity(len);
+	let mut items = Vec::with_capacity(len.min(64));
 	for _ in 0..len {
 		items.push(T::decode(input)?);
 	}
 	Ok(items)
 }
 
-fn decode_bounded_justification<Block: BlockT, TId: GrandpaAuthorityId>(
-	encoded: &[u8],
+pub(crate) fn decode_bounded_justification_from_reader<Block: BlockT, TId: GrandpaAuthorityId>(
+	input: &mut &[u8],
 ) -> Result<GrandpaJustification<Block, TId>, codec::Error> {
-	let mut input = encoded;
-	let round = u64::decode(&mut input)?;
-	let target_hash = Block::Hash::decode(&mut input)?;
-	let target_number = NumberFor::<Block>::decode(&mut input)?;
+	let round = u64::decode(input)?;
+	let target_hash = Block::Hash::decode(input)?;
+	let target_number = NumberFor::<Block>::decode(input)?;
 	let precommits: Vec<
 		finality_grandpa::SignedPrecommit<
 			Block::Hash,
@@ -107,18 +106,26 @@ fn decode_bounded_justification<Block: BlockT, TId: GrandpaAuthorityId>(
 			TId::GrandpaSignature,
 			TId,
 		>,
-	> = decode_bounded_vec(&mut input, MAX_JUSTIFICATION_PRECOMMITS, MAX_JUSTIFICATION_DECODED_BYTES)?;
+	> = decode_bounded_vec(input, MAX_JUSTIFICATION_PRECOMMITS, MAX_JUSTIFICATION_DECODED_BYTES)?;
 	let votes_ancestries: Vec<Block::Header> =
-		decode_bounded_vec(&mut input, MAX_JUSTIFICATION_ANCESTRIES, MAX_JUSTIFICATION_DECODED_BYTES)?;
-	if !input.is_empty() {
-		return Err("trailing bytes after justification".into())
-	}
+		decode_bounded_vec(input, MAX_JUSTIFICATION_ANCESTRIES, MAX_JUSTIFICATION_DECODED_BYTES)?;
 	Ok(sp_consensus_grandpa::GrandpaJustification {
 		round,
 		commit: finality_grandpa::Commit { target_hash, target_number, precommits },
 		votes_ancestries,
 	}
 	.into())
+}
+
+fn decode_bounded_justification<Block: BlockT, TId: GrandpaAuthorityId>(
+	encoded: &[u8],
+) -> Result<GrandpaJustification<Block, TId>, codec::Error> {
+	let mut input = encoded;
+	let justification = decode_bounded_justification_from_reader::<Block, TId>(&mut input)?;
+	if !input.is_empty() {
+		return Err("trailing bytes after justification".into())
+	}
+	Ok(justification)
 }
 
 impl<Block: BlockT, Id: GrandpaAuthorityId> GrandpaJustification<Block, Id> {
@@ -165,6 +172,41 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> GrandpaJustification<Block, Id> {
 			}
 			.into(),
 		)
+	}
+
+	/// Encode in legacy untagged Ed25519 wire format whenever all precommit signers and
+	/// signatures convert losslessly to legacy Ed25519, preserving mixed-fleet compatibility.
+	pub fn encode_wire(&self) -> Vec<u8> {
+		if !Id::IS_LEGACY_ED25519 && !self.justification.commit.precommits.is_empty() {
+			let maybe_legacy = self
+				.justification
+				.commit
+				.precommits
+				.iter()
+				.map(|signed| {
+					Some(finality_grandpa::SignedPrecommit {
+						precommit: signed.precommit.clone(),
+						signature: Id::as_legacy_ed25519_sig(&signed.signature)?,
+						id: signed.id.as_legacy_ed25519()?,
+					})
+				})
+				.collect::<Option<Vec<_>>>();
+			if let Some(precommits) = maybe_legacy {
+				let legacy: GrandpaJustification<Block, AuthorityId> =
+					sp_consensus_grandpa::GrandpaJustification {
+						round: self.justification.round,
+						commit: finality_grandpa::Commit {
+							target_hash: self.justification.commit.target_hash,
+							target_number: self.justification.commit.target_number,
+							precommits,
+						},
+						votes_ancestries: self.justification.votes_ancestries.clone(),
+					}
+					.into();
+				return legacy.encode()
+			}
+		}
+		self.encode()
 	}
 
 	/// Decode a justification, falling back to legacy untagged Ed25519 encoding for pre-cutover

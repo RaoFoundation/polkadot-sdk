@@ -137,14 +137,40 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> WarpSyncProof<Block, Id> {
 		self.encode()
 	}
 
-	/// Decode a warp sync proof, falling back to legacy Ed25519 format when appropriate.
+	/// Decode a warp sync proof with bounded fragment and justification decoding, falling back to
+	/// legacy Ed25519 format when appropriate.
 	pub fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
-		let primary_err = match Self::decode_all(&mut &bytes[..]) {
+		const MAX_WARP_FRAGMENTS: usize = 1024;
+		fn decode_bounded_warp<Block: BlockT, TId: GrandpaAuthorityId>(
+			bytes: &[u8],
+		) -> Result<WarpSyncProof<Block, TId>, codec::Error> {
+			let mut input = bytes;
+			let len = codec::Compact::<u32>::decode(&mut input)?.0 as usize;
+			if len > MAX_WARP_FRAGMENTS {
+				return Err("warp sync proof exceeds maximum fragment count".into())
+			}
+			let mut proofs = Vec::with_capacity(len.min(64));
+			for _ in 0..len {
+				let header = Block::Header::decode(&mut input)?;
+				let justification =
+					crate::justification::decode_bounded_justification_from_reader::<Block, TId>(
+						&mut input,
+					)?;
+				proofs.push(WarpSyncFragment { header, justification });
+			}
+			let is_finished = bool::decode(&mut input)?;
+			if !input.is_empty() {
+				return Err("trailing bytes after warp sync proof".into())
+			}
+			Ok(WarpSyncProof { proofs, is_finished })
+		}
+
+		let primary_err = match decode_bounded_warp::<Block, Id>(bytes) {
 			Ok(proof) => return Ok(proof),
 			Err(err) => err,
 		};
 		if !Id::IS_LEGACY_ED25519 {
-			if let Ok(legacy) = WarpSyncProof::<Block, AuthorityId>::decode_all(&mut &bytes[..]) {
+			if let Ok(legacy) = decode_bounded_warp::<Block, AuthorityId>(bytes) {
 				let proofs: Option<Vec<WarpSyncFragment<Block, Id>>> = legacy
 					.proofs
 					.into_iter()

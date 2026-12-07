@@ -559,7 +559,7 @@ pub(crate) fn update_best_justification<Block: BlockT, F, R, Id: GrandpaAuthorit
 where
 	F: FnOnce(&[(&'static [u8], &[u8])]) -> R,
 {
-	let encoded_justification = justification.encode();
+	let encoded_justification = justification.encode_wire();
 	write_aux(&[(BEST_JUSTIFICATION, &encoded_justification[..])])
 }
 

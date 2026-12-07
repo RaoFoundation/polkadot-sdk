@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use codec::Encode;
 use sc_consensus_grandpa::{GrandpaAuthorityId, GrandpaJustification};
 use serde::{Deserialize, Serialize};
 use sp_runtime::traits::Block as BlockT;
@@ -29,6 +28,6 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> From<GrandpaJustification<Block, Id>
 	for JustificationNotification
 {
 	fn from(notification: GrandpaJustification<Block, Id>) -> Self {
-		JustificationNotification(notification.encode().into())
+		JustificationNotification(notification.encode_wire().into())
 	}
 }

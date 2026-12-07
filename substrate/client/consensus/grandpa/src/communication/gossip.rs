@@ -358,7 +358,7 @@ fn decode_bounded_gossip_vec<T: Decode>(
 	if len > max_items || len.saturating_mul(core::mem::size_of::<T>()) > max_bytes {
 		return Err("gossip vector exceeds bounded limit".into())
 	}
-	let mut items = Vec::with_capacity(len);
+	let mut items = Vec::with_capacity(len.min(64));
 	for _ in 0..len {
 		items.push(T::decode(input)?);
 	}
@@ -443,6 +443,95 @@ fn decode_bounded_gossip_message<Block: BlockT, TId: GrandpaAuthorityId>(
 }
 
 impl<Block: BlockT, Id: GrandpaAuthorityId> GossipMessage<Block, Id> {
+	/// Encode in legacy untagged Ed25519 wire format whenever all contained keys and signatures
+	/// convert losslessly to legacy Ed25519, preserving mixed-fleet rolling-upgrade compatibility.
+	pub(crate) fn encode_wire(&self) -> Vec<u8> {
+		if !Id::IS_LEGACY_ED25519 {
+			match self {
+				GossipMessage::Vote(v) =>
+					if let (Some(id), Some(sig)) = (
+						v.message.id.as_legacy_ed25519(),
+						Id::as_legacy_ed25519_sig(&v.message.signature),
+					) {
+						return GossipMessage::<Block, AuthorityId>::Vote(VoteMessage {
+							round: v.round,
+							set_id: v.set_id,
+							message: finality_grandpa::SignedMessage {
+								message: v.message.message.clone(),
+								signature: sig,
+								id,
+							},
+						})
+						.encode()
+					},
+				GossipMessage::Commit(c) => {
+					let legacy_auth: Option<Vec<_>> = c
+						.message
+						.auth_data
+						.iter()
+						.map(|(sig, id)| {
+							Some((Id::as_legacy_ed25519_sig(sig)?, id.as_legacy_ed25519()?))
+						})
+						.collect();
+					if let Some(auth_data) = legacy_auth {
+						return GossipMessage::<Block, AuthorityId>::Commit(FullCommitMessage {
+							round: c.round,
+							set_id: c.set_id,
+							message: finality_grandpa::CompactCommit {
+								target_hash: c.message.target_hash,
+								target_number: c.message.target_number,
+								precommits: c.message.precommits.clone(),
+								auth_data,
+							},
+						})
+						.encode()
+					}
+				},
+				GossipMessage::CatchUp(c) => {
+					let prevotes: Option<Vec<_>> = c
+						.message
+						.prevotes
+						.iter()
+						.map(|p| {
+							Some(finality_grandpa::SignedPrevote {
+								prevote: p.prevote.clone(),
+								signature: Id::as_legacy_ed25519_sig(&p.signature)?,
+								id: p.id.as_legacy_ed25519()?,
+							})
+						})
+						.collect();
+					let precommits: Option<Vec<_>> = c
+						.message
+						.precommits
+						.iter()
+						.map(|p| {
+							Some(finality_grandpa::SignedPrecommit {
+								precommit: p.precommit.clone(),
+								signature: Id::as_legacy_ed25519_sig(&p.signature)?,
+								id: p.id.as_legacy_ed25519()?,
+							})
+						})
+						.collect();
+					if let (Some(prevotes), Some(precommits)) = (prevotes, precommits) {
+						return GossipMessage::<Block, AuthorityId>::CatchUp(FullCatchUpMessage {
+							set_id: c.set_id,
+							message: finality_grandpa::CatchUp {
+								round_number: c.message.round_number,
+								prevotes,
+								precommits,
+								base_hash: c.message.base_hash,
+								base_number: c.message.base_number,
+							},
+						})
+						.encode()
+					}
+				},
+				GossipMessage::Neighbor(_) | GossipMessage::CatchUpRequest(_) => {},
+			}
+		}
+		self.encode()
+	}
+
 	/// Decode a gossip message with bounded entry counts and decoded memory on both standard
 	/// and legacy Ed25519 decoding paths.
 	pub(crate) fn decode_maybe_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
@@ -1747,7 +1836,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> sc_network_gossip::Validator<Block>
 		};
 
 		if let Some(packet) = packet {
-			let packet_data = GossipMessage::<Block, Id>::from(packet).encode();
+			let packet_data = GossipMessage::<Block, Id>::from(packet).encode_wire();
 			context.send_message(who, packet_data);
 		}
 	}
@@ -1766,7 +1855,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> sc_network_gossip::Validator<Block>
 
 		// not with lock held!
 		if let Some(msg) = peer_reply {
-			context.send_message(who, msg.encode());
+			context.send_message(who, msg.encode_wire());
 		}
 
 		for topic in broadcast_topics {

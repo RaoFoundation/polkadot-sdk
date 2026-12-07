@@ -295,7 +295,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> NetworkBri
 						set_id: SetId(set_id),
 					});
 
-					gossip_engine.lock().register_gossip_message(topic, message.encode());
+					gossip_engine.lock().register_gossip_message(topic, message.encode_wire());
 				}
 
 				trace!(
@@ -519,7 +519,7 @@ impl<B: BlockT, N: Network<B>, S: Syncing<B>, Id: GrandpaAuthorityId> Future
 		loop {
 			match self.neighbor_packet_worker.lock().poll_next_unpin(cx) {
 				Poll::Ready(Some((to, packet))) => {
-					self.gossip_engine.lock().send_message(to, packet.encode());
+					self.gossip_engine.lock().send_message(to, packet.encode_wire());
 				},
 				Poll::Ready(None) =>
 					return Poll::Ready(Err(Error::Network(
@@ -918,7 +918,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId> Sink<Message<Block::Header>>
 
 			// propagate the message to peers
 			let topic = round_topic::<Block>(self.round, self.set_id);
-			self.network.lock().gossip_message(topic, message.encode(), false);
+			self.network.lock().gossip_message(topic, message.encode_wire(), false);
 
 			// forward the message to the inner sender.
 			return self.sender.start_send(signed).map_err(|e| {
@@ -1216,7 +1216,7 @@ impl<Block: BlockT, Id: GrandpaAuthorityId>
 			commit.target_number,
 			|to, neighbor| self.neighbor_sender.send(to, neighbor),
 		);
-		self.network.lock().gossip_message(topic, message.encode(), false);
+		self.network.lock().gossip_message(topic, message.encode_wire(), false);
 
 		Ok(())
 	}

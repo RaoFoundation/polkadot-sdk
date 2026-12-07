@@ -499,16 +499,23 @@ pub(crate) fn decode_grandpa_authorities<Id: GrandpaAuthorityId>(
 }
 
 /// Call the versioned GRANDPA authorities runtime API (`GrandpaApi_grandpa_authorities_v4` when
-/// available for parameterized authority types, falling back to legacy v3
-/// `GrandpaApi_grandpa_authorities` for pre-v4 historical runtimes).
+/// the target block's runtime advertises `GrandpaApi` version >= 4 for parameterized authority
+/// types, otherwise legacy v3 `GrandpaApi_grandpa_authorities` for pre-v4 historical runtimes).
 pub(crate) fn call_grandpa_authorities<Block: BlockT, Id: GrandpaAuthorityId, E: CallExecutor<Block>>(
 	executor: &E,
 	at_hash: Block::Hash,
 ) -> Result<AuthorityList<Id>, ClientError> {
 	if !Id::IS_LEGACY_ED25519 {
-		if let Ok(raw) =
-			executor.call(at_hash, "GrandpaApi_grandpa_authorities_v4", &[], CallContext::Offchain)
-		{
+		let has_v4 = CallExecutor::runtime_version(executor, at_hash)?
+			.api_version(&<dyn sp_consensus_grandpa::GrandpaApi<Block, Id> as sp_api::RuntimeApiInfo>::ID)
+			.is_some_and(|v| v >= 4);
+		if has_v4 {
+			let raw = executor.call(
+				at_hash,
+				"GrandpaApi_grandpa_authorities_v4",
+				&[],
+				CallContext::Offchain,
+			)?;
 			return AuthorityList::<Id>::decode_all(&mut &raw[..]).map_err(|err| {
 				ClientError::CallResultDecode("failed to decode GRANDPA v4 authorities set", err)
 			})
