@@ -22,7 +22,6 @@
 use crate::{
 	self as pallet_grandpa, AuthorityId, AuthorityList, Config, ConsensusLog, SessionAuthorityId,
 };
-use codec::Encode;
 use finality_grandpa;
 use frame_election_provider_support::{
 	bounds::{ElectionBounds, ElectionBoundsBuilder},
@@ -209,7 +208,7 @@ impl Config for Test {
 }
 
 pub fn grandpa_log(log: ConsensusLog<u64>) -> DigestItem {
-	DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode())
+	DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode_for_digest())
 }
 
 pub fn to_authorities(vec: Vec<(u64, u64)>) -> AuthorityList {

@@ -189,8 +189,8 @@ impl ProvideRuntimeApi<Block> for TestApi {
 
 sp_api::mock_impl_runtime_apis! {
 	impl GrandpaApi<Block> for RuntimeApi {
-		fn grandpa_authorities(&self) -> AuthorityList {
-			self.inner.genesis_authorities.clone()
+		fn grandpa_authorities(&self) -> sp_consensus_grandpa::LegacyAuthorityList {
+			sp_consensus_grandpa::legacy_authority_list(&self.inner.genesis_authorities)
 		}
 
 		fn current_set_id(&self) -> SetId {
@@ -219,6 +219,10 @@ sp_api::mock_impl_runtime_apis! {
 
 		fn pq_grandpa_from_set_id(&self) -> Option<SetId> {
 			self.inner.pq_grandpa_from_set_id
+		}
+
+		fn pq_grandpa_authorities(&self) -> AuthorityList {
+			self.inner.genesis_authorities.clone()
 		}
 	}
 }
@@ -2946,4 +2950,119 @@ async fn legacy_to_pq_and_slh_handoff_between_independent_nodes() {
 		assert_eq!(set.set_id, 2);
 		assert_eq!(set.current_authorities, slh_set);
 	}
+}
+
+// Runtime-first GRANDPA rollout must preserve v498 32-byte digest compatibility before PQ
+// activation while rejecting legacy digests once PQ GRANDPA is active.
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn runtime_first_classical_digest_imports_pre_pq_and_rejects_post_pq() {
+	use codec::DecodeAll;
+
+	let genesis_authorities = make_ids(&[Ed25519Keyring::Alice, Ed25519Keyring::Bob]);
+	let next_classical = make_ids(&[Ed25519Keyring::Charlie, Ed25519Keyring::Dave]);
+	let legacy_digest = sp_consensus_grandpa::ConsensusLog::<BlockNumber>::ScheduledChange(
+		ScheduledChange { next_authorities: next_classical.clone(), delay: 0 },
+	)
+	.encode_for_digest();
+	let legacy_forced_digest = sp_consensus_grandpa::ConsensusLog::<BlockNumber>::ForcedChange(
+		0,
+		ScheduledChange { next_authorities: next_classical.clone(), delay: 0 },
+	)
+	.encode_for_digest();
+	// Confirm digests are in exact v498 32-byte layout (smaller than canonical 33-byte layout).
+	assert!(
+		sp_consensus_grandpa::ConsensusLog::<BlockNumber>::decode_all(&mut &legacy_digest[..])
+			.is_err()
+	);
+	assert!(sp_consensus_grandpa::ConsensusLog::<BlockNumber>::decode_all(
+		&mut &legacy_forced_digest[..]
+	)
+	.is_err());
+
+	// 1. Pre-PQ ScheduledChange in v498 layout is recognized by 501 GrandpaBlockImport.
+	let mut net_pre = GrandpaTestNet::new(TestApi::new(genesis_authorities.clone()), 1, 0);
+	net_pre.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		builder
+			.push_deposit_log_digest_item(DigestItem::Consensus(
+				GRANDPA_ENGINE_ID,
+				legacy_digest.clone(),
+			))
+			.unwrap();
+		builder.build().unwrap().block
+	});
+	let set_pre: AuthoritySet<Hash, BlockNumber> =
+		aux_schema::load_authorities(&*net_pre.peer(0).client().as_client())
+			.expect("authority set persisted");
+	let pending_pre: Vec<_> = set_pre.pending_changes().collect();
+	assert_eq!(pending_pre.len(), 1);
+	assert_eq!(pending_pre[0].next_authorities, next_classical);
+
+	// 2. Pre-PQ ForcedChange in v498 layout is enacted on import by 501 GrandpaBlockImport.
+	let mut net_forced = GrandpaTestNet::new(TestApi::new(genesis_authorities.clone()), 1, 0);
+	net_forced.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		builder
+			.push_deposit_log_digest_item(DigestItem::Consensus(
+				GRANDPA_ENGINE_ID,
+				legacy_forced_digest.clone(),
+			))
+			.unwrap();
+		builder.build().unwrap().block
+	});
+	let set_forced: AuthoritySet<Hash, BlockNumber> =
+		aux_schema::load_authorities(&*net_forced.peer(0).client().as_client())
+			.expect("authority set persisted");
+	assert_eq!(set_forced.set_id, 1);
+	assert_eq!(set_forced.current_authorities, next_classical);
+
+	// 3. Post-PQ activation (pq_grandpa_from_set_id == Some(1) in parent state):
+	// legacy-encoded digests are ignored while canonical tagged digests are recognized.
+	let mut net_post = GrandpaTestNet::new(TestApi::new(genesis_authorities.clone()), 1, 0);
+	net_post.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		builder
+			.push_storage_change(b":pq_grandpa_from_set_id".to_vec(), Some(1u64.encode()))
+			.unwrap();
+		builder.build().unwrap().block
+	});
+	net_post.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		builder
+			.push_deposit_log_digest_item(DigestItem::Consensus(
+				GRANDPA_ENGINE_ID,
+				legacy_digest.clone(),
+			))
+			.unwrap();
+		builder.build().unwrap().block
+	});
+	let set_post: AuthoritySet<Hash, BlockNumber> =
+		aux_schema::load_authorities(&*net_post.peer(0).client().as_client())
+			.expect("authority set persisted");
+	assert_eq!(set_post.set_id, 0);
+	assert_eq!(set_post.pending_changes().count(), 0);
+	assert_eq!(set_post.current_authorities, genesis_authorities);
+
+	// Canonical PQ-tagged ScheduledChange on top of pq_grandpa_from_set_id == Some(1) IS accepted.
+	let ml_pk = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44
+		.public_from_seed(&[55u8; 32])
+		.unwrap();
+	let ml_id = AuthorityId::new(subtensor_pq_consensus::ConsensusSchemeId::MlDsa44, ml_pk).unwrap();
+	let next_pq = vec![(ml_id, 1)];
+	let canonical_pq_digest = sp_consensus_grandpa::ConsensusLog::<BlockNumber>::ScheduledChange(
+		ScheduledChange { next_authorities: next_pq.clone(), delay: 0 },
+	)
+	.encode_for_digest();
+	net_post.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		builder
+			.push_deposit_log_digest_item(DigestItem::Consensus(
+				GRANDPA_ENGINE_ID,
+				canonical_pq_digest.clone(),
+			))
+			.unwrap();
+		builder.build().unwrap().block
+	});
+	let set_post_pq: AuthoritySet<Hash, BlockNumber> =
+		aux_schema::load_authorities(&*net_post.peer(0).client().as_client())
+			.expect("authority set persisted");
+	let pending_pq: Vec<_> = set_post_pq.pending_changes().collect();
+	assert_eq!(pending_pq.len(), 1);
+	assert_eq!(pending_pq[0].next_authorities, next_pq);
 }

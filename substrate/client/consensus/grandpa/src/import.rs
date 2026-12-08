@@ -36,7 +36,8 @@ use sp_api::{ApiExt, Core, RuntimeApiInfo};
 use sp_blockchain::BlockStatus;
 use sp_consensus::{BlockOrigin, Error as ConsensusError, SelectChain};
 use sp_consensus_grandpa::{
-	AuthorityList, ConsensusLog, GrandpaApi, ScheduledChange, SetId, GRANDPA_ENGINE_ID,
+	AuthorityList, ConsensusLog, GrandpaApi, PqGrandpaConsensusApi, ScheduledChange, SetId,
+	GRANDPA_ENGINE_ID,
 };
 use sp_runtime::{
 	generic::OpaqueDigestItemId,
@@ -367,9 +368,8 @@ where
 
 		// Select the authority codec from the parent state that executed this block,
 		// propagating lookup errors instead of silently dropping handoff digests.
-		let legacy = !self
-			.inner
-			.runtime_api()
+		let runtime_api = self.inner.runtime_api();
+		let has_pq_api = runtime_api
 			.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
 				*header.parent_hash(),
 			)
@@ -379,13 +379,40 @@ where
 					header.parent_hash(),
 				))
 			})?;
-		// check for forced change.
-		if let Some((median_last_finalized, change)) = if legacy {
+		let allow_legacy_digest = if !has_pq_api {
+			true
+		} else {
+			let pq_from_set_id = runtime_api
+				.pq_grandpa_from_set_id(*header.parent_hash())
+				.map_err(|e| {
+					ConsensusError::ClientImport(format!(
+						"Could not inspect PQ GRANDPA activation at parent {:?}: {e}",
+						header.parent_hash(),
+					))
+				})?;
+			let current_set_id = self.current_set_id(*header.parent_hash())?;
+			!sp_consensus_grandpa::slh_grandpa_enabled(
+				current_set_id.saturating_add(1),
+				pq_from_set_id,
+			)
+		};
+		// check for forced change. Pre-PQ runtimes (including runtime-first 501 rollouts
+		// while all voters are classical) emit raw 32-byte legacy digests so v498 nodes
+		// decode them identically; canonical and legacy non-empty lists are disjoint.
+		let forced_change = if !has_pq_api {
 			find_legacy_change::<NumberFor<Block>>(header, true)
 				.and_then(|(median, change)| median.map(|m| (m, change)))
 		} else {
-			find_forced_change_exact::<Block>(header)
-		} {
+			find_forced_change_exact::<Block>(header).or_else(|| {
+				allow_legacy_digest
+					.then(|| {
+						find_legacy_change::<NumberFor<Block>>(header, true)
+							.and_then(|(median, change)| median.map(|m| (m, change)))
+					})
+					.flatten()
+			})
+		};
+		if let Some((median_last_finalized, change)) = forced_change {
 			return Ok(Some(PendingChange {
 				next_authorities: change.next_authorities,
 				delay: change.delay,
@@ -396,11 +423,19 @@ where
 		}
 
 		// check normal scheduled change.
-		let Some(change) = (if legacy {
+		let scheduled_change = if !has_pq_api {
 			find_legacy_change::<NumberFor<Block>>(header, false).map(|(_, change)| change)
 		} else {
-			find_scheduled_change_exact::<Block>(header)
-		}) else {
+			find_scheduled_change_exact::<Block>(header).or_else(|| {
+				allow_legacy_digest
+					.then(|| {
+						find_legacy_change::<NumberFor<Block>>(header, false)
+							.map(|(_, change)| change)
+					})
+					.flatten()
+			})
+		};
+		let Some(change) = scheduled_change else {
 			return Ok(None);
 		};
 		Ok(Some(PendingChange {
@@ -693,12 +728,19 @@ where
 								"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active without a verified warp proof".into(),
 							));
 						}
-						let legacy = !self
+						let pq_api_version = self
 							.inner
 							.runtime_api()
-							.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(hash)
+							.api_version::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
+								hash,
+							)
 							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-						let authorities = if legacy {
+						let authorities = if pq_api_version.is_some_and(|v| v >= 3) {
+							self.inner
+								.runtime_api()
+								.pq_grandpa_authorities(hash)
+								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+						} else {
 							let raw = self
 								.inner
 								.executor()
@@ -711,11 +753,6 @@ where
 								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
 							subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(&raw)
 								.ok_or(ConsensusError::InvalidAuthoritiesSet)?
-						} else {
-							self.inner
-								.runtime_api()
-								.grandpa_authorities(hash)
-								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
 						};
 						let set_id = self.current_set_id(hash)?;
 						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;

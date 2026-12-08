@@ -35,14 +35,15 @@ use crate::{
 		AuthoritySet, AuthoritySetChanges, DelayKind, PendingChange, SharedAuthoritySet,
 	},
 	environment::{
-		CompletedRound, CompletedRounds, CurrentRounds, HasVoted, SharedVoterSetState,
-		VoterSetState,
+		CompletedRound, CompletedRounds, CurrentRounds, HasVoted, LegacySignedRoundEntry,
+		SharedVoterSetState, VoterSetState,
 	},
 	GrandpaJustification, NewAuthoritySet, LOG_TARGET,
 };
 
 const VERSION_KEY: &[u8] = b"grandpa_schema_version";
 const SET_STATE_KEY: &[u8] = b"grandpa_completed_round";
+const LEGACY_SIGNED_ROUNDS_KEY: &[u8] = b"grandpa_legacy_signed_rounds";
 const CONCLUDED_ROUNDS: &[u8] = b"grandpa_concluded_rounds";
 const AUTHORITY_SET_KEY: &[u8] = b"grandpa_voters";
 const BEST_JUSTIFICATION: &[u8] = b"grandpa_best_justification";
@@ -249,16 +250,80 @@ pub(crate) fn load_decode<B: AuxStore, T: Decode>(
 	}
 }
 
+type PreservedLegacySignedRounds<Block> =
+	(SetId, std::collections::BTreeMap<RoundNumber, LegacySignedRoundEntry<Block>>);
+
+fn load_preserved_legacy_signed_rounds<Block: BlockT, B: AuxStore>(
+	backend: &B,
+	expected_set_id: SetId,
+) -> ClientResult<std::collections::BTreeMap<RoundNumber, LegacySignedRoundEntry<Block>>> {
+	let mut entries = std::collections::BTreeMap::new();
+	if let Some(raw) = backend.get_aux(LEGACY_SIGNED_ROUNDS_KEY)? {
+		if let Ok((set_id, stored)) =
+			PreservedLegacySignedRounds::<Block>::decode_all(&mut &raw[..])
+		{
+			if set_id == expected_set_id {
+				entries.extend(stored);
+			}
+		}
+	}
+	if let Some(raw_state) = backend.get_aux(SET_STATE_KEY)? {
+		if let Some((set_id, stored)) =
+			VoterSetState::<Block>::decode_legacy_signed_entries(&raw_state)
+		{
+			if set_id == expected_set_id {
+				for (round, entry) in stored {
+					entries.entry(round).or_insert(entry);
+				}
+			}
+		}
+	}
+	Ok(entries)
+}
+
+fn encode_voter_set_state_for_aux<Block: BlockT, B: AuxStore>(
+	backend: &B,
+	state: &VoterSetState<Block>,
+) -> ClientResult<(Vec<u8>, Option<Vec<u8>>)> {
+	let preserved = match state {
+		VoterSetState::Live { completed_rounds, current_rounds }
+			if current_rounds.values().any(|v| matches!(v, HasVoted::LegacyYes(_))) =>
+			load_preserved_legacy_signed_rounds::<Block, _>(backend, completed_rounds.set_info().0)?,
+		_ => std::collections::BTreeMap::new(),
+	};
+	let (encoded_state, updated_preserved) = state.encode_for_aux_with_legacy_signed(&preserved);
+	Ok((encoded_state, updated_preserved.map(|value| value.encode())))
+}
+
 fn load_voter_set_state<Block: BlockT, B: AuxStore>(
 	backend: &B,
 ) -> ClientResult<Option<VoterSetState<Block>>> {
-	backend
-		.get_aux(SET_STATE_KEY)?
-		.map(|bytes| {
-			VoterSetState::<Block>::decode_with_legacy(&bytes)
-				.map_err(|e| ClientError::Backend(format!("GRANDPA DB is corrupted: {e}")))
-		})
-		.transpose()
+	let Some(bytes) = backend.get_aux(SET_STATE_KEY)? else { return Ok(None) };
+	let mut state = VoterSetState::<Block>::decode_with_legacy(&bytes)
+		.map_err(|e| ClientError::Backend(format!("GRANDPA DB is corrupted: {e}")))?;
+	if let VoterSetState::Live { completed_rounds, current_rounds } = &mut state {
+		if let Some(raw) = backend.get_aux(LEGACY_SIGNED_ROUNDS_KEY)? {
+			if let Ok((set_id, preserved)) =
+				PreservedLegacySignedRounds::<Block>::decode_all(&mut &raw[..])
+			{
+				if set_id == completed_rounds.set_info().0 {
+					for (round, entry) in preserved {
+						if let Some(slot) = current_rounds.get_mut(&round) {
+							if matches!(
+								slot,
+								HasVoted::Yes(id, _) if id.legacy_bytes() == Some(&entry.id)
+							) {
+								*slot = HasVoted::LegacyYes(
+									sp_consensus_grandpa::AuthorityId::Legacy(entry.id),
+								);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	Ok(Some(state))
 }
 
 fn load_authority_set<Block: BlockT, B: AuxStore>(
@@ -346,15 +411,27 @@ where
 	// Atomically persist version bump and migrated records only after decoding succeeds (#66).
 	let encoded_version = CURRENT_VERSION.encode();
 	let encoded_set = new_set.encode_for_aux();
-	let encoded_state = set_state.encode_for_aux();
-	backend.insert_aux(
-		&[
-			(VERSION_KEY, encoded_version.as_slice()),
-			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
-			(SET_STATE_KEY, encoded_state.as_slice()),
-		],
-		&[],
-	)?;
+	let (encoded_state, encoded_preserved) = encode_voter_set_state_for_aux(backend, &set_state)?;
+	if let Some(preserved_bytes) = encoded_preserved {
+		backend.insert_aux(
+			&[
+				(VERSION_KEY, encoded_version.as_slice()),
+				(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+				(SET_STATE_KEY, encoded_state.as_slice()),
+				(LEGACY_SIGNED_ROUNDS_KEY, preserved_bytes.as_slice()),
+			],
+			&[],
+		)?;
+	} else {
+		backend.insert_aux(
+			&[
+				(VERSION_KEY, encoded_version.as_slice()),
+				(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+				(SET_STATE_KEY, encoded_state.as_slice()),
+			],
+			&[LEGACY_SIGNED_ROUNDS_KEY],
+		)?;
+	}
 
 	Ok(Some((new_set, set_state)))
 }
@@ -454,15 +531,27 @@ where
 
 	let encoded_version = CURRENT_VERSION.encode();
 	let encoded_set = new_set.encode_for_aux();
-	let encoded_state = set_state.encode_for_aux();
-	backend.insert_aux(
-		&[
-			(VERSION_KEY, encoded_version.as_slice()),
-			(AUTHORITY_SET_KEY, encoded_set.as_slice()),
-			(SET_STATE_KEY, encoded_state.as_slice()),
-		],
-		&[],
-	)?;
+	let (encoded_state, encoded_preserved) = encode_voter_set_state_for_aux(backend, &set_state)?;
+	if let Some(preserved_bytes) = encoded_preserved {
+		backend.insert_aux(
+			&[
+				(VERSION_KEY, encoded_version.as_slice()),
+				(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+				(SET_STATE_KEY, encoded_state.as_slice()),
+				(LEGACY_SIGNED_ROUNDS_KEY, preserved_bytes.as_slice()),
+			],
+			&[],
+		)?;
+	} else {
+		backend.insert_aux(
+			&[
+				(VERSION_KEY, encoded_version.as_slice()),
+				(AUTHORITY_SET_KEY, encoded_set.as_slice()),
+				(SET_STATE_KEY, encoded_state.as_slice()),
+			],
+			&[LEGACY_SIGNED_ROUNDS_KEY],
+		)?;
+	}
 
 	Ok(Some((new_set, set_state)))
 }
@@ -625,7 +714,21 @@ pub(crate) fn write_voter_set_state<Block: BlockT, B: AuxStore>(
 	backend: &B,
 	state: &VoterSetState<Block>,
 ) -> ClientResult<()> {
-	backend.insert_aux(&[(SET_STATE_KEY, state.encode_for_aux().as_slice())], &[])
+	let (encoded_state, encoded_preserved) = encode_voter_set_state_for_aux(backend, state)?;
+	if let Some(preserved_bytes) = encoded_preserved {
+		backend.insert_aux(
+			&[
+				(SET_STATE_KEY, encoded_state.as_slice()),
+				(LEGACY_SIGNED_ROUNDS_KEY, preserved_bytes.as_slice()),
+			],
+			&[],
+		)
+	} else {
+		backend.insert_aux(
+			&[(SET_STATE_KEY, encoded_state.as_slice())],
+			&[LEGACY_SIGNED_ROUNDS_KEY],
+		)
+	}
 }
 
 /// Atomically write a concluded round and the corresponding voter set state.
@@ -637,12 +740,23 @@ pub(crate) fn write_concluded_round_and_voter_set_state<Block: BlockT, B: AuxSto
 	let mut round_key = CONCLUDED_ROUNDS.to_vec();
 	round_data.number.using_encoded(|number| round_key.extend(number));
 	let encoded_round = round_data.encode_for_aux();
-	let encoded_state = state.encode_for_aux();
+	let (encoded_state, encoded_preserved) = encode_voter_set_state_for_aux(backend, state)?;
 
-	backend.insert_aux(
-		&[(&round_key[..], encoded_round.as_slice()), (SET_STATE_KEY, encoded_state.as_slice())],
-		&[],
-	)
+	if let Some(preserved_bytes) = encoded_preserved {
+		backend.insert_aux(
+			&[
+				(&round_key[..], encoded_round.as_slice()),
+				(SET_STATE_KEY, encoded_state.as_slice()),
+				(LEGACY_SIGNED_ROUNDS_KEY, preserved_bytes.as_slice()),
+			],
+			&[],
+		)
+	} else {
+		backend.insert_aux(
+			&[(&round_key[..], encoded_round.as_slice()), (SET_STATE_KEY, encoded_state.as_slice())],
+			&[LEGACY_SIGNED_ROUNDS_KEY],
+		)
+	}
 }
 
 #[cfg(test)]

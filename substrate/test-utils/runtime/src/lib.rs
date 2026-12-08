@@ -787,7 +787,7 @@ impl_runtime_apis! {
 	}
 
 	impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
-		fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
+		fn grandpa_authorities() -> sp_consensus_grandpa::LegacyAuthorityList {
 			Vec::new()
 		}
 
@@ -821,6 +821,10 @@ impl_runtime_apis! {
 		fn pq_grandpa_from_set_id() -> Option<sp_consensus_grandpa::SetId> {
 			sp_io::storage::get(b":pq_grandpa_from_set_id")
 				.and_then(|raw| sp_consensus_grandpa::SetId::decode(&mut &raw[..]).ok())
+		}
+
+		fn pq_grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
+			Vec::new()
 		}
 	}
 

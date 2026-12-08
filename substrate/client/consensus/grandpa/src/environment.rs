@@ -291,6 +291,18 @@ impl<Block: BlockT> CompletedRounds<Block> {
 /// which votes have we cast and what are they.
 pub type CurrentRounds<Block> = BTreeMap<RoundNumber, HasVoted<<Block as BlockT>::Header>>;
 
+/// Preserved original fields of a historical signature-bearing pre-501 `HasVoted` record.
+///
+/// Retaining both the decoded `Vote` and exact raw signed-entry bytes avoids substituting
+/// dummy zero targets/signatures or prematurely switching to the PQ aux format while all
+/// authorities remain classical (#63).
+#[derive(Debug, Clone, Encode, Decode, PartialEq)]
+pub(crate) struct LegacySignedRoundEntry<Block: BlockT> {
+	pub(crate) id: [u8; 32],
+	pub(crate) vote: Vote<Block::Header>,
+	pub(crate) raw_signed_entry: Vec<u8>,
+}
+
 /// The state of the current voter set, whether it is currently active or not
 /// and information related to the previously completed rounds. Current round
 /// voting status is used when restarting the voter, i.e. it will re-use the
@@ -343,10 +355,61 @@ impl<Block: BlockT> VoterSetState<Block> {
 		Ok(state)
 	}
 
+	/// Extract exact original signed-vote entries if `bytes` is a historical signature-bearing
+	/// pre-501 `VoterSetState`. Returns `None` for canonical PQ or unsigned pre-501 records.
+	pub(crate) fn decode_legacy_signed_entries(
+		bytes: &[u8],
+	) -> Option<(SetId, BTreeMap<RoundNumber, LegacySignedRoundEntry<Block>>)> {
+		if Self::decode_all(&mut &bytes[..]).is_ok() {
+			return None;
+		}
+		let mut unsigned_input = bytes;
+		if Self::decode_legacy_current_rounds(&mut unsigned_input, false).is_ok() &&
+			unsigned_input.is_empty()
+		{
+			return None;
+		}
+		let mut input = bytes;
+		if u8::decode(&mut input).ok()? != 0 {
+			return None;
+		}
+		let completed_rounds = CompletedRounds::<Block>::decode_legacy(&mut input).ok()?;
+		let count = codec::Compact::<u32>::decode(&mut input).ok()?.0 as usize;
+		if input.len() < count.checked_mul(9)? {
+			return None;
+		}
+		let mut entries = BTreeMap::new();
+		for _ in 0..count {
+			let round = RoundNumber::decode(&mut input).ok()?;
+			let (_, entry) = decode_legacy_vote_entry::<Block::Header>(&mut input, true).ok()?;
+			if let Some((id, vote, raw_signed_entry)) = entry {
+				entries.insert(round, LegacySignedRoundEntry { id, vote, raw_signed_entry });
+			}
+		}
+		if !input.is_empty() || entries.is_empty() {
+			return None;
+		}
+		Some((completed_rounds.set_id, entries))
+	}
+
 	/// Encode for aux DB persistence, preserving raw 32-byte IDs and 64-byte signatures
-	/// while all records are classical (#63). Historical signature-bearing `HasVoted::LegacyYes`
-	/// records remain in the legacy signed format instead of being rewritten to the PQ codec.
+	/// while all records are classical (#63).
 	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+		self.encode_for_aux_with_legacy_signed(&BTreeMap::new()).0
+	}
+
+	/// Encode for aux DB persistence with access to preserved historical signed-vote records (#63).
+	///
+	/// - When all live votes are historical signed entries (`LegacyYes`) and preserved bytes exist,
+	///   writes the exact original signed targets and signatures verbatim (never substituting zeros).
+	/// - When historical signed entries coexist with current classical votes (`Yes`), writes the
+	///   v498 unsigned legacy format using each historical vote's real original targets and returns
+	///   the active preserved set so 501 restarts keep the `LegacyYes` barrier intact.
+	/// - Never fabricates dummy targets/signatures if no preserved original bytes exist.
+	pub(crate) fn encode_for_aux_with_legacy_signed(
+		&self,
+		preserved: &BTreeMap<RoundNumber, LegacySignedRoundEntry<Block>>,
+	) -> (Vec<u8>, Option<(SetId, BTreeMap<RoundNumber, LegacySignedRoundEntry<Block>>)>) {
 		#[derive(Encode)]
 		struct LegacySignedMessage<'a, Header: HeaderT> {
 			message: &'a crate::Message<Header>,
@@ -406,26 +469,60 @@ impl<Block: BlockT> VoterSetState<Block> {
 		match self {
 			Self::Paused { completed_rounds } => {
 				let Some(encoded_cr) = encode_legacy_completed_rounds(completed_rounds) else {
-					return self.encode();
+					return (self.encode(), None);
 				};
 				let mut out = Vec::with_capacity(1 + encoded_cr.len());
 				out.push(1u8);
 				out.extend_from_slice(&encoded_cr);
-				out
+				(out, None)
 			},
 			Self::Live { completed_rounds, current_rounds } => {
 				let Some(encoded_cr) = encode_legacy_completed_rounds(completed_rounds) else {
-					return self.encode();
+					return (self.encode(), None);
 				};
 				let has_legacy_yes =
 					current_rounds.values().any(|v| matches!(v, HasVoted::LegacyYes(_)));
 				if has_legacy_yes {
-					// Preserve legacy signed-vote wire layout when all live entries are
-					// classical barriers or unvoted rounds, avoiding a premature rewrite
-					// to the PQ format before PQ activation (#63).
-					if current_rounds.values().any(|v| matches!(v, HasVoted::Yes(_, _))) {
-						return self.encode();
+					let mut active_preserved = BTreeMap::new();
+					for (round, has_voted) in current_rounds {
+						if let HasVoted::LegacyYes(id) = has_voted {
+							let Some(raw_id) = id.legacy_bytes() else {
+								return (self.encode(), None);
+							};
+							let Some(entry) = preserved.get(round).filter(|e| &e.id == raw_id)
+							else {
+								return (self.encode(), None);
+							};
+							active_preserved.insert(*round, entry.clone());
+						}
 					}
+					let has_current_yes =
+						current_rounds.values().any(|v| matches!(v, HasVoted::Yes(_, _)));
+					if !has_current_yes {
+						// Only historical signed entries remain: emit exact original signed
+						// targets and signatures verbatim.
+						let mut out = Vec::new();
+						out.push(0u8);
+						out.extend_from_slice(&encoded_cr);
+						codec::Compact(current_rounds.len() as u32).encode_to(&mut out);
+						for (round, has_voted) in current_rounds {
+							round.encode_to(&mut out);
+							match has_voted {
+								HasVoted::No => out.push(0u8),
+								HasVoted::LegacyYes(_) => {
+									let Some(entry) = active_preserved.get(round) else {
+										return (self.encode(), None);
+									};
+									out.extend_from_slice(&entry.raw_signed_entry);
+								},
+								HasVoted::Yes(_, _) => return (self.encode(), None),
+							}
+						}
+						return (out, None);
+					}
+					// Mixed historical signed + current classical votes: emit v498 unsigned
+					// legacy format with real targets for every round, and persist the
+					// historical signed metadata in the sidecar key for 501 restarts.
 					let mut out = Vec::new();
 					out.push(0u8);
 					out.extend_from_slice(&encoded_cr);
@@ -434,26 +531,25 @@ impl<Block: BlockT> VoterSetState<Block> {
 						round.encode_to(&mut out);
 						match has_voted {
 							HasVoted::No => out.push(0u8),
-							HasVoted::LegacyYes(id) => {
+							HasVoted::LegacyYes(_) => {
+								let Some(entry) = active_preserved.get(round) else {
+									return (self.encode(), None);
+								};
+								out.push(1u8);
+								out.extend_from_slice(&entry.id);
+								entry.vote.encode_to(&mut out);
+							},
+							HasVoted::Yes(id, vote) => {
 								let Some(raw_id) = id.legacy_bytes() else {
-									return self.encode();
+									return (self.encode(), None);
 								};
 								out.push(1u8);
 								out.extend_from_slice(raw_id);
-								// Signed legacy Vote::Precommit(None, zero_prevote, zero_precommit).
-								out.push(2u8);
-								out.push(0u8);
-								Block::Hash::default().encode_to(&mut out);
-								NumberFor::<Block>::zero().encode_to(&mut out);
-								out.extend_from_slice(&[0u8; 64]);
-								Block::Hash::default().encode_to(&mut out);
-								NumberFor::<Block>::zero().encode_to(&mut out);
-								out.extend_from_slice(&[0u8; 64]);
+								vote.encode_to(&mut out);
 							},
-							HasVoted::Yes(_, _) => return self.encode(),
 						}
 					}
-					return out;
+					return (out, Some((completed_rounds.set_id, active_preserved)));
 				}
 				let mut out = Vec::new();
 				out.push(0u8);
@@ -465,16 +561,16 @@ impl<Block: BlockT> VoterSetState<Block> {
 						HasVoted::No => out.push(0u8),
 						HasVoted::Yes(id, vote) => {
 							let Some(raw_id) = id.legacy_bytes() else {
-								return self.encode();
+								return (self.encode(), None);
 							};
 							out.push(1u8);
 							out.extend_from_slice(raw_id);
 							vote.encode_to(&mut out);
 						},
-						HasVoted::LegacyYes(_) => return self.encode(),
+						HasVoted::LegacyYes(_) => return (self.encode(), None),
 					}
 				}
-				out
+				(out, None)
 			},
 		}
 	}
@@ -659,8 +755,16 @@ pub(crate) fn decode_legacy_vote<Header: HeaderT>(
 	input: &mut &[u8],
 	signed_votes: bool,
 ) -> Result<HasVoted<Header>, codec::Error> {
+	decode_legacy_vote_entry(input, signed_votes).map(|(vote, _)| vote)
+}
+
+fn decode_legacy_vote_entry<Header: HeaderT>(
+	input: &mut &[u8],
+	signed_votes: bool,
+) -> Result<(HasVoted<Header>, Option<([u8; 32], Vote<Header>, Vec<u8>)>), codec::Error> {
+	let start = *input;
 	match u8::decode(input)? {
-		0 => return Ok(HasVoted::No),
+		0 => return Ok((HasVoted::No, None)),
 		1 => {},
 		_ => return Err("invalid legacy HasVoted variant".into()),
 	}
@@ -697,11 +801,13 @@ pub(crate) fn decode_legacy_vote<Header: HeaderT>(
 		},
 		_ => return Err("invalid legacy vote variant".into()),
 	};
+	let consumed = start.len().saturating_sub(input.len());
+	let raw = start[..consumed].to_vec();
 	let id = AuthorityId::Legacy(authority);
 	if signed_votes {
-		Ok(HasVoted::LegacyYes(id))
+		Ok((HasVoted::LegacyYes(id), Some((authority, vote, raw))))
 	} else {
-		Ok(HasVoted::Yes(id, vote))
+		Ok((HasVoted::Yes(id, vote), None))
 	}
 }
 

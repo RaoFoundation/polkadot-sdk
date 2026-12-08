@@ -2372,8 +2372,8 @@ sp_api::impl_runtime_apis! {
 	}
 
 	impl fg_primitives::GrandpaApi<Block> for Runtime {
-		fn grandpa_authorities() -> Vec<(GrandpaId, u64)> {
-			Grandpa::grandpa_authorities()
+		fn grandpa_authorities() -> fg_primitives::LegacyAuthorityList {
+			fg_primitives::legacy_authority_list(&Grandpa::grandpa_authorities())
 		}
 
 		fn current_set_id() -> fg_primitives::SetId {

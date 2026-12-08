@@ -405,6 +405,7 @@ fn later_rounds_remain_votable_after_legacy_vote() {
 
 #[test]
 fn classical_legacy_yes_remains_legacy_encoded_for_downgrade() {
+	let client = MemoryAux::default();
 	let authority_set = AuthoritySet::<H256, u64>::new(
 		vec![(AuthorityId::Legacy([0x82; 32]), 1)],
 		0,
@@ -413,19 +414,115 @@ fn classical_legacy_yes_remains_legacy_encoded_for_downgrade() {
 		AuthoritySetChanges::empty(),
 	)
 	.unwrap();
-	let mut current_rounds = CurrentRounds::<TestBlock>::new();
-	current_rounds.insert(6, HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32])));
-	current_rounds.insert(7, HasVoted::No);
-	let state = VoterSetState::Live {
-		completed_rounds: voter_set_state_with_stale_rounds(&authority_set).completed_rounds(),
-		current_rounds,
+	let completed_rounds = voter_set_state_with_stale_rounds(&authority_set).completed_rounds();
+	let prevote_hash = H256::repeat_byte(0xaa);
+	let precommit_hash = H256::repeat_byte(0xbb);
+	let mut raw_signed = Vec::new();
+	raw_signed.push(0u8);
+	raw_signed.extend(encode_legacy_completed_rounds(&completed_rounds));
+	raw_signed.extend(codec::Compact(2u32).encode());
+	// Round 6: historical signed Precommit with real hashes and non-zero signatures.
+	raw_signed.extend(6u64.encode());
+	raw_signed.push(1u8);
+	raw_signed.extend([0x82; 32]);
+	raw_signed.extend([2u8, 0u8]);
+	raw_signed.extend(prevote_hash.encode());
+	raw_signed.extend(60u64.encode());
+	raw_signed.extend([0x77u8; 64]);
+	raw_signed.extend(precommit_hash.encode());
+	raw_signed.extend(61u64.encode());
+	raw_signed.extend([0x88u8; 64]);
+	// Round 7: unvoted.
+	raw_signed.extend(7u64.encode());
+	raw_signed.push(0u8);
+
+	client
+		.insert_aux(
+			&[
+				(VERSION_KEY, &3u32.encode()[..]),
+				(AUTHORITY_SET_KEY, authority_set.encode_for_aux().as_slice()),
+				(SET_STATE_KEY, &raw_signed[..]),
+			],
+			&[],
+		)
+		.unwrap();
+
+	// 1. Historical-signed-only rewrite preserves exact original targets and signatures verbatim
+	//    (never substituting zero hashes/numbers/signatures or switching to PQ format, #63).
+	let loaded =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	let state_only_historical = VoterSetState::Live {
+		completed_rounds: loaded.set_state.read().completed_rounds(),
+		current_rounds: BTreeMap::from([
+			(6, HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32]))),
+			(7, HasVoted::No),
+		]),
 	};
-	let encoded = state.encode_for_aux();
-	// Must NOT fall back to the new PQ encoding while all authorities are still classical (#63).
-	assert_ne!(encoded, state.encode());
-	assert!(VoterSetState::<TestBlock>::decode_all(&mut &encoded[..]).is_err());
-	let decoded = VoterSetState::<TestBlock>::decode_with_legacy(&encoded).unwrap();
-	assert_eq!(decoded, state);
+	write_voter_set_state(&client, &state_only_historical).unwrap();
+	let persisted_only_historical = client.get_aux(SET_STATE_KEY).unwrap().unwrap();
+	assert_eq!(persisted_only_historical, raw_signed);
+	assert!(client.get_aux(LEGACY_SIGNED_ROUNDS_KEY).unwrap().is_none());
+
+	// 2. Mixed state (historical signed round 6 + newly cast classical vote in round 7) writes
+	//    SET_STATE_KEY in v498's unsigned legacy format with real targets for BOTH rounds, so
+	//    rollback to v498 recovers the original vote targets instead of failing on PQ format.
+	let vote7 = Vote::<<TestBlock as BlockT>::Header>::Prevote(
+		None,
+		Prevote::<<TestBlock as BlockT>::Header>::new(H256::repeat_byte(0xcc), 70),
+	);
+	let state_mixed = VoterSetState::Live {
+		completed_rounds: completed_rounds.clone(),
+		current_rounds: BTreeMap::from([
+			(6, HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32]))),
+			(7, HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), vote7.clone())),
+		]),
+	};
+	write_voter_set_state(&client, &state_mixed).unwrap();
+	let persisted_mixed = client.get_aux(SET_STATE_KEY).unwrap().unwrap();
+	assert_ne!(persisted_mixed, state_mixed.encode());
+	assert!(VoterSetState::<TestBlock>::decode_all(&mut &persisted_mixed[..]).is_err());
+	// A v498 node decodes SET_STATE_KEY directly as unsigned legacy VoterSetState with real targets.
+	let v498_view = VoterSetState::<TestBlock>::decode_with_legacy(&persisted_mixed).unwrap();
+	let VoterSetState::Live { current_rounds: v498_rounds, .. } = v498_view else {
+		panic!("expected live voter state");
+	};
+	assert_eq!(
+		v498_rounds.get(&6),
+		Some(&HasVoted::Yes(
+			AuthorityId::Legacy([0x82; 32]),
+			Vote::Precommit(
+				None,
+				Prevote::<<TestBlock as BlockT>::Header>::new(prevote_hash, 60),
+				Precommit::<<TestBlock as BlockT>::Header>::new(precommit_hash, 61),
+			),
+		))
+	);
+	assert_eq!(
+		v498_rounds.get(&7),
+		Some(&HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), vote7.clone()))
+	);
+	// Meanwhile, reloading on the upgraded 501 node keeps round 6 as LegacyYes barrier + round 7 live.
+	let reloaded_mixed =
+		load_persistent::<TestBlock, _, _>(&client, H256::random(), 0, || unreachable!()).unwrap();
+	assert_eq!(
+		reloaded_mixed.set_state.has_voted(6),
+		HasVoted::LegacyYes(AuthorityId::Legacy([0x82; 32]))
+	);
+	assert_eq!(
+		reloaded_mixed.set_state.has_voted(7),
+		HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), vote7.clone())
+	);
+
+	// 3. Once round 6 retires and only round 7 remains, the sidecar key is cleaned up automatically.
+	let state_only_current = VoterSetState::Live {
+		completed_rounds,
+		current_rounds: BTreeMap::from([(
+			7,
+			HasVoted::Yes(AuthorityId::Legacy([0x82; 32]), vote7),
+		)]),
+	};
+	write_voter_set_state(&client, &state_only_current).unwrap();
+	assert!(client.get_aux(LEGACY_SIGNED_ROUNDS_KEY).unwrap().is_none());
 }
 
 // A live pre-501 HasVoted::Precommit stores no signatures: failing to decode it

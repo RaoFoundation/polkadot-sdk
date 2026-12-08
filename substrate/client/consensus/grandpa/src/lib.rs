@@ -56,7 +56,7 @@
 
 #![warn(missing_docs)]
 
-use codec::Decode;
+use codec::DecodeAll;
 use futures::{prelude::*, StreamExt};
 use log::{debug, error, info};
 use parking_lot::RwLock;
@@ -499,24 +499,33 @@ where
 {
 	fn get(&self) -> Result<AuthorityList, ClientError> {
 		let at = self.expect_block_hash_from_id(&BlockId::Number(Zero::zero()))?;
-		let legacy = !self
+		let pq_api_version = self
 			.runtime_api()
-			.has_api::<dyn PqGrandpaConsensusApi<Block>>(at)
+			.api_version::<dyn PqGrandpaConsensusApi<Block>>(at)
 			.map_err(|error| ClientError::Application(Box::new(error)))?;
+		if pq_api_version.is_some_and(|v| v >= 3) {
+			return self
+				.executor()
+				.call(at, "PqGrandpaConsensusApi_pq_grandpa_authorities", &[], CallContext::Offchain)
+				.and_then(|call_result| {
+					DecodeAll::decode_all(&mut &call_result[..]).map_err(|err| {
+						ClientError::CallResultDecode(
+							"failed to decode PQ GRANDPA authorities set proof",
+							err,
+						)
+					})
+				})
+		}
 		self.executor()
 			.call(at, "GrandpaApi_grandpa_authorities", &[], CallContext::Offchain)
 			.and_then(|call_result| {
-				if legacy {
-					return subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(&call_result)
-						.ok_or_else(|| ClientError::CallResultDecode(
-							"invalid exact-length legacy GRANDPA authorities",
-							codec::Error::from("invalid legacy authority list"),
-						))
-				}
-				Decode::decode(&mut &call_result[..]).map_err(|err| {
+				subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(
+					&call_result,
+				)
+				.ok_or_else(|| {
 					ClientError::CallResultDecode(
-						"failed to decode GRANDPA authorities set proof",
-						err,
+						"invalid exact-length legacy GRANDPA authorities",
+						codec::Error::from("invalid legacy authority list"),
 					)
 				})
 			})

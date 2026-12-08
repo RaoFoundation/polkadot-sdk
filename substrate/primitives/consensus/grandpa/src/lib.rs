@@ -255,6 +255,26 @@ pub type RoundNumber = u64;
 /// A list of Grandpa authorities with associated weights.
 pub type AuthorityList = Vec<(AuthorityId, AuthorityWeight)>;
 
+/// A list of v498-compatible legacy 32-byte Ed25519 Grandpa authorities with weights.
+pub type LegacyAuthorityList = Vec<(SessionAuthorityId, AuthorityWeight)>;
+
+/// Convert an authority list to raw 32-byte legacy Ed25519 keys for v498 runtime API
+/// compatibility. Returns an empty list once any PQ authority is present so un-upgraded
+/// v498 nodes fail closed instead of misdecoding tagged PQ keys.
+pub fn legacy_authority_list(authorities: &[(AuthorityId, AuthorityWeight)]) -> LegacyAuthorityList {
+	authorities
+		.iter()
+		.map(|(id, weight)| {
+			id.legacy_bytes()
+				.copied()
+				.map(sp_core::ed25519::Public::from_raw)
+				.map(SessionAuthorityId::from)
+				.map(|public| (public, *weight))
+		})
+		.collect::<Option<Vec<_>>>()
+		.unwrap_or_default()
+}
+
 /// A GRANDPA message for a substrate chain.
 pub type Message<Header> =
 	finality_grandpa::Message<<Header as HeaderT>::Hash, <Header as HeaderT>::Number>;
@@ -402,6 +422,53 @@ impl<N: Codec> ConsensusLog<N> {
 		match self {
 			ConsensusLog::Resume(delay) => Some(delay),
 			_ => None,
+		}
+	}
+
+	/// Encode for block header consensus digests.
+	///
+	/// Classical-only non-empty `ScheduledChange` and `ForcedChange` logs use the exact
+	/// v498 raw 32-byte Ed25519 authority layout so runtime-first rollouts stay compatible
+	/// with v498 nodes before PQ activation. Once any PQ authority appears, canonical
+	/// tagged `PqAuthorityId` encoding is emitted so upgraded nodes decode PQ keys and
+	/// un-upgraded v498 nodes fail closed.
+	pub fn encode_for_digest(&self) -> Vec<u8> {
+		fn encode_legacy_scheduled_change<N: Codec>(change: &ScheduledChange<N>) -> Option<Vec<u8>> {
+			if change.next_authorities.is_empty() {
+				return None;
+			}
+			let mut out = Vec::new();
+			codec::Compact(change.next_authorities.len() as u32).encode_to(&mut out);
+			for (id, weight) in &change.next_authorities {
+				let raw = id.legacy_bytes()?;
+				out.extend_from_slice(raw);
+				weight.encode_to(&mut out);
+			}
+			change.delay.encode_to(&mut out);
+			Some(out)
+		}
+
+		match self {
+			Self::ScheduledChange(change) => {
+				if let Some(encoded_change) = encode_legacy_scheduled_change(change) {
+					let mut out = Vec::with_capacity(1 + encoded_change.len());
+					out.push(1u8);
+					out.extend_from_slice(&encoded_change);
+					return out;
+				}
+				self.encode()
+			},
+			Self::ForcedChange(median, change) => {
+				if let Some(encoded_change) = encode_legacy_scheduled_change(change) {
+					let mut out = Vec::new();
+					out.push(2u8);
+					median.encode_to(&mut out);
+					out.extend_from_slice(&encoded_change);
+					return out;
+				}
+				self.encode()
+			},
+			_ => self.encode(),
 		}
 	}
 }
@@ -1222,6 +1289,63 @@ mod pq_signature_tests {
 		assert_eq!(signature.scheme, ConsensusSchemeId::MlDsa44);
 		assert_eq!(signature.signature.len(), 2420);
 	}
+
+	#[test]
+	fn consensus_log_and_legacy_authority_list_stay_v498_compatible_pre_pq() {
+		let raw_a = [0x11u8; 32];
+		let raw_b = [0x22u8; 32];
+		let legacy_set: AuthorityList =
+			vec![(PqAuthorityId::Legacy(raw_a), 1), (PqAuthorityId::Legacy(raw_b), 2)];
+		let v498_list = legacy_authority_list(&legacy_set);
+		assert_eq!(v498_list.len(), 2);
+		assert_eq!(AsRef::<[u8]>::as_ref(&v498_list[0].0), &raw_a);
+		assert_eq!(AsRef::<[u8]>::as_ref(&v498_list[1].0), &raw_b);
+
+		// ScheduledChange and ForcedChange with all-classical voters emit exact 32-byte v498 layout.
+		let scheduled = ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+			next_authorities: legacy_set.clone(),
+			delay: 5,
+		});
+		let digest = scheduled.encode_for_digest();
+		let mut expected = vec![1u8];
+		codec::Compact(2u32).encode_to(&mut expected);
+		expected.extend_from_slice(&raw_a);
+		1u64.encode_to(&mut expected);
+		expected.extend_from_slice(&raw_b);
+		2u64.encode_to(&mut expected);
+		5u32.encode_to(&mut expected);
+		assert_eq!(digest, expected);
+
+		let forced = ConsensusLog::<u32>::ForcedChange(
+			9,
+			ScheduledChange { next_authorities: legacy_set, delay: 3 },
+		);
+		let forced_digest = forced.encode_for_digest();
+		let mut expected_forced = vec![2u8];
+		9u32.encode_to(&mut expected_forced);
+		codec::Compact(2u32).encode_to(&mut expected_forced);
+		expected_forced.extend_from_slice(&raw_a);
+		1u64.encode_to(&mut expected_forced);
+		expected_forced.extend_from_slice(&raw_b);
+		2u64.encode_to(&mut expected_forced);
+		3u32.encode_to(&mut expected_forced);
+		assert_eq!(forced_digest, expected_forced);
+
+		// Once any PQ voter is present, legacy_authority_list fails closed (empty) and
+		// encode_for_digest emits canonical tagged PQ SCALE.
+		let pq_id = PqAuthorityId::new(
+			ConsensusSchemeId::MlDsa44,
+			ConsensusSchemeId::MlDsa44.public_from_seed(&[3; 32]).unwrap(),
+		)
+		.unwrap();
+		let pq_set: AuthorityList = vec![(pq_id, 1)];
+		assert!(legacy_authority_list(&pq_set).is_empty());
+		let pq_scheduled = ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+			next_authorities: pq_set,
+			delay: 5,
+		});
+		assert_eq!(pq_scheduled.encode_for_digest(), pq_scheduled.encode());
+	}
 }
 
 /// An opaque type used to represent the key ownership proof at the runtime API
@@ -1244,13 +1368,10 @@ sp_api::decl_runtime_apis! {
 	/// The consensus protocol will coordinate the handoff externally.
 	#[api_version(3)]
 	pub trait GrandpaApi {
-		/// Get the current GRANDPA authorities and weights. This should not change except
-		/// for when changes are scheduled and the corresponding delay has passed.
-		///
-		/// When called at block B, it will return the set of authorities that should be
-		/// used to finalize descendants of this block (B+1, B+2, ...). The block B itself
-		/// is finalized by the authorities from block B-1.
-		fn grandpa_authorities() -> AuthorityList;
+		/// Get the current GRANDPA authorities and weights in v498-compatible raw 32-byte
+		/// Ed25519 layout prior to PQ activation (empty once PQ authorities are active).
+		/// PQ-aware nodes should query `PqGrandpaConsensusApi::pq_grandpa_authorities` instead.
+		fn grandpa_authorities() -> LegacyAuthorityList;
 
 		/// Submits an unsigned extrinsic to report an equivocation. The caller
 		/// must provide the equivocation proof and a key ownership proof
@@ -1286,12 +1407,14 @@ sp_api::decl_runtime_apis! {
 	}
 
 	/// Runtime selection of the post-quantum consensus signature schemes.
-	#[api_version(2)]
+	#[api_version(3)]
 	pub trait PqGrandpaConsensusApi {
 		/// First Aura slot that must use SLH-DSA-SHAKE-128s.
 		fn pq_aura_from_slot() -> Option<u64>;
 		/// First GRANDPA authority set ID that must use SLH-DSA-SHAKE-128s.
 		/// `None` means SLH-DSA is not activated.
 		fn pq_grandpa_from_set_id() -> Option<SetId>;
+		/// Current GRANDPA authorities and weights in canonical `PqAuthorityId` form.
+		fn pq_grandpa_authorities() -> AuthorityList;
 	}
 }

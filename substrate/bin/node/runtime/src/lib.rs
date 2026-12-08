@@ -3136,8 +3136,8 @@ pallet_revive::impl_runtime_apis_plus_revive!(
 	}
 
 	impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
-		fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
-			Grandpa::grandpa_authorities()
+		fn grandpa_authorities() -> sp_consensus_grandpa::LegacyAuthorityList {
+			sp_consensus_grandpa::legacy_authority_list(&Grandpa::grandpa_authorities())
 		}
 
 		fn current_set_id() -> sp_consensus_grandpa::SetId {
