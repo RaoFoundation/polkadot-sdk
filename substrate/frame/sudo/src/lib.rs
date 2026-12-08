@@ -184,6 +184,18 @@ pub mod pallet {
 			+ UnfilteredDispatchable<RuntimeOrigin = Self::RuntimeOrigin>
 			+ GetDispatchInfo;
 
+		/// Additional runtime policy on replacing or removing the Sudo authority.
+		#[pallet::no_default]
+		fn ensure_key_change(_successor: Option<&Self::AccountId>) -> DispatchResult {
+			Ok(())
+		}
+
+		/// Upper bound on checking the runtime's key-change policy.
+		#[pallet::no_default]
+		fn key_change_weight() -> Weight {
+			Weight::zero()
+		}
+
 		/// Type representing the weight of this pallet
 		type WeightInfo: WeightInfo;
 	}
@@ -240,7 +252,7 @@ pub mod pallet {
 		/// Authenticates the current sudo key and sets the given AccountId (`new`) as the new sudo
 		/// key.
 		#[pallet::call_index(2)]
-		#[pallet::weight(T::WeightInfo::set_key())]
+		#[pallet::weight(T::WeightInfo::set_key().saturating_add(T::key_change_weight()))]
 		pub fn set_key(
 			origin: OriginFor<T>,
 			new: AccountIdLookupOf<T>,
@@ -248,6 +260,7 @@ pub mod pallet {
 			Self::ensure_sudo(origin)?;
 
 			let new = T::Lookup::lookup(new)?;
+			T::ensure_key_change(Some(&new))?;
 			Self::deposit_event(Event::KeyChanged { old: Key::<T>::get(), new: new.clone() });
 			Key::<T>::put(new);
 
@@ -288,10 +301,11 @@ pub mod pallet {
 		///
 		/// **This cannot be un-done.**
 		#[pallet::call_index(4)]
-		#[pallet::weight(T::WeightInfo::remove_key())]
+		#[pallet::weight(T::WeightInfo::remove_key().saturating_add(T::key_change_weight()))]
 		pub fn remove_key(origin: OriginFor<T>) -> DispatchResultWithPostInfo {
 			Self::ensure_sudo(origin)?;
 
+			T::ensure_key_change(None)?;
 			Self::deposit_event(Event::KeyRemoved {});
 			Key::<T>::kill();
 
