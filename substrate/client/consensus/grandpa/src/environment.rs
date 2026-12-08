@@ -2035,7 +2035,7 @@ where
 			apply_aux(import_op, insert, &[])
 		})?;
 
-		let new_authorities = if let Some((canon_hash, canon_number)) = status.new_set_block {
+		let mut new_authorities = if let Some((canon_hash, canon_number)) = status.new_set_block {
 			// the authority set has changed.
 			let (new_id, set_ref) = authority_set_guard.current();
 
@@ -2070,6 +2070,63 @@ where
 		} else {
 			None
 		};
+
+		// A deferred forced change recovered at startup (or already imported before its
+		// standard predecessor finalized) can now mature immediately once this standard
+		// change completes.
+		if new_authorities.is_some() {
+			let best_number = client.info().best_number;
+			let is_descendent = is_descendent_of::<Block, _>(&*client, None);
+			let matured: Vec<_> = authority_set_guard
+				.pending_changes()
+				.filter(|change| {
+					matches!(change.delay_kind, crate::authorities::DelayKind::Best { .. }) &&
+						change.effective_number() <= best_number
+				})
+				.cloned()
+				.collect();
+			for change in matured {
+				let height = change.effective_number();
+				let Some(eff_hash) = client.hash(height)? else { continue };
+				if eff_hash != change.canon_hash && !is_descendent(&change.canon_hash, &eff_hash)? {
+					continue
+				}
+				match authority_set_guard.apply_forced_changes(
+					eff_hash,
+					height,
+					&is_descendent,
+					initial_sync,
+					telemetry.clone(),
+				) {
+					Ok(Some((median, next))) => {
+						let canon_number = median.min(number);
+						let canon_hash = if canon_number == number {
+							hash
+						} else {
+							client.hash(canon_number)?.ok_or_else(|| {
+								Error::Blockchain(format!(
+									"Missing canonical block #{canon_number:?} for forced GRANDPA handoff"
+								))
+							})?
+						};
+						*authority_set_guard = next;
+						let (new_id, set_ref) = authority_set_guard.current();
+						new_authorities = Some(NewAuthoritySet {
+							canon_hash,
+							canon_number,
+							set_id: new_id,
+							authorities: set_ref.to_vec(),
+						});
+						break
+					},
+					Ok(None) => {},
+					Err(
+						crate::authorities::Error::ForcedAuthoritySetChangeDependencyUnsatisfied(_),
+					) => break,
+					Err(e) => return Err(Error::Safety(e.to_string())),
+				}
+			}
+		}
 
 		if status.changed {
 			let write_result = crate::aux_schema::update_authority_set::<Block, _, _>(

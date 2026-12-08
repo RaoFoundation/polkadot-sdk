@@ -29,7 +29,18 @@ pub const PQ_TRANSACTION_CONTEXT: &[u8] = b"bittensor/pq-keys/v1/transaction";
 pub const AURA_CONTEXT: &[u8] = b"bittensor/consensus/aura/v1";
 pub const GRANDPA_CONTEXT: &[u8] = b"bittensor/consensus/grandpa/v1";
 pub const POP_CONTEXT: &[u8] = b"bittensor/consensus/pop/v1";
+pub const POP_ACCOUNT_CONTEXT: &[u8] = b"bittensor/consensus/pop-account/v1";
 pub const PQ_CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"ml01");
+
+/// Construct the canonical proof-of-possession message binding a consensus public key
+/// to its encoded payout account bytes.
+pub fn pop_message(account_encoded: &[u8], raw_public: &[u8]) -> Vec<u8> {
+	let mut msg = Vec::with_capacity(4 + account_encoded.len() + raw_public.len());
+	msg.extend_from_slice(&(account_encoded.len() as u32).to_le_bytes());
+	msg.extend_from_slice(account_encoded);
+	msg.extend_from_slice(raw_public);
+	msg
+}
 
 /// Common interface for consensus schemes. All verification is portable no_std code.
 pub trait PqConsensusScheme {

@@ -824,7 +824,9 @@ impl_runtime_apis! {
 		}
 
 		fn pq_grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
-			Vec::new()
+			sp_io::storage::get(b":pq_grandpa_authorities")
+				.and_then(|raw| sp_consensus_grandpa::AuthorityList::decode(&mut &raw[..]).ok())
+				.unwrap_or_default()
 		}
 	}
 

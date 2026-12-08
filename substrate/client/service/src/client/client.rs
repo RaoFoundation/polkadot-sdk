@@ -1862,6 +1862,21 @@ where
 			self.apply_finality(operation, hash, justification, notify)
 		})
 	}
+
+	fn stored_justifications(
+		&self,
+		hash: Block::Hash,
+	) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
+		self.backend.blockchain().justifications(hash)
+	}
+
+	fn append_justification(
+		&self,
+		hash: Block::Hash,
+		justification: Justification,
+	) -> sp_blockchain::Result<()> {
+		self.backend.append_justification(hash, justification)
+	}
 }
 
 impl<B, E, Block, RA> Finalizer<Block, B> for &Client<B, E, Block, RA>
@@ -1887,6 +1902,21 @@ where
 		notify: bool,
 	) -> sp_blockchain::Result<()> {
 		(**self).finalize_block(hash, justification, notify)
+	}
+
+	fn stored_justifications(
+		&self,
+		hash: Block::Hash,
+	) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
+		(**self).stored_justifications(hash)
+	}
+
+	fn append_justification(
+		&self,
+		hash: Block::Hash,
+		justification: Justification,
+	) -> sp_blockchain::Result<()> {
+		(**self).append_justification(hash, justification)
 	}
 }
 

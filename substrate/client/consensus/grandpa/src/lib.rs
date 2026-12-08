@@ -598,7 +598,7 @@ where
 		})?;
 
 	let mut persistent_data = persistent_data;
-	recover_missed_pq_changes(
+	recover_missed_pq_changes::<Block, BE, _, _>(
 		&*client,
 		&select_chain,
 		&authority_set_hard_forks,
@@ -658,6 +658,15 @@ where
 }
 
 const PQ_SCAN_KEY: &[u8] = b"grandpa_pq_recovery_frontier_v1";
+pub(crate) const PQ_MISSING_JUSTIFICATIONS_KEY: &[u8] = b"grandpa_pq_missing_justifications_v1";
+
+#[derive(Clone, Debug, codec::Encode, codec::Decode, PartialEq, Eq)]
+pub(crate) struct MissingFinalizedJustification<H, N> {
+	pub(crate) hash: H,
+	pub(crate) number: N,
+	pub(crate) set_id: SetId,
+	pub(crate) authorities: AuthorityList,
+}
 
 #[derive(codec::Encode, codec::Decode, PartialEq)]
 struct RecoveryFrontier<H> {
@@ -720,14 +729,16 @@ fn scan_recovery_forks<Block: BlockT, Signal>(
 /// A v498 importer may have stored a handoff header without recording its tagged
 /// voters. Recover from locally executed headers before starting the voter or
 /// requesting justifications. Finalization still authenticates ordinary handoffs.
-fn recover_missed_pq_changes<Block: BlockT, C, SC>(
+fn recover_missed_pq_changes<Block: BlockT, BE, C, SC>(
 	client: &C,
 	select_chain: &SC,
 	hard_forks: &[AuthoritySetHardFork<Block>],
 	persistent: &mut aux_schema::PersistentData<Block>,
 ) -> ClientResult<()>
 where
+	BE: Backend<Block>,
 	C: AuxStore
+		+ Finalizer<Block, BE>
 		+ HeaderBackend<Block>
 		+ HeaderMetadata<Block, Error = ClientError>
 		+ ProvideRuntimeApi<Block>,
@@ -735,14 +746,15 @@ where
 	SC: SelectChain<Block>,
 {
 	use authorities::{DelayKind, PendingChange};
+	use codec::Encode;
 	use sp_runtime::traits::Header;
 	let info = client.info();
 	if persistent
-			.authority_set
-			.inner()
-			.current_authorities
-			.iter()
-			.any(|(id, _)| id.scheme().is_some())
+		.authority_set
+		.inner()
+		.current_authorities
+		.iter()
+		.any(|(id, _)| id.scheme().is_some())
 	{
 		return Ok(())
 	}
@@ -751,56 +763,24 @@ where
 	let mut set = persistent.authority_set.inner().clone();
 	let mut handoff = None;
 
-	// The outgoing voters can finalize the zero-delay handoff itself. The legacy
-	// importer then stops at that block with the previous set still in aux. Its
-	// finalized header already authenticates the ordinary change.
-	if !info.finalized_number.is_zero() &&
-		!hard_forks.iter().any(|fork| fork.block.0 == info.finalized_hash)
-	{
-		let header = client
-			.header(info.finalized_hash)?
-			.ok_or_else(|| ClientError::UnknownBlock(format!("{:?}", info.finalized_hash)))?;
-		if let Some(change) = import::find_scheduled_change_exact::<Block>(&header).filter(|c| {
-			c.delay.is_zero() &&
-				c.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
-				import::find_forced_change_exact::<Block>(&header).is_none()
-		}) {
-			let next_id = set
-				.set_id
-				.checked_add(1)
-				.ok_or_else(|| ClientError::Backend("GRANDPA set ID overflow".into()))?;
-			let mut history = set.authority_set_changes.clone();
-			history.append(set.set_id, info.finalized_number);
-			let mut next = authorities::AuthoritySet::new(
-				change.next_authorities,
-				next_id,
-				fork_tree::ForkTree::new(),
-				Vec::new(),
-				history,
-			)
-			.ok_or_else(|| {
-				ClientError::Backend("Invalid finalized GRANDPA authority set".into())
-			})?;
-			let mut pending = set.pending_changes().cloned().collect::<Vec<_>>();
-			pending.sort_by_key(|change| change.canon_height);
-			for pending in pending {
-				if pending.effective_number() > info.finalized_number &&
-					(ancestry(&info.finalized_hash, &pending.canon_hash)? ||
-						ancestry(&pending.canon_hash, &info.finalized_hash)?)
-				{
-					next.add_pending_change(pending, &ancestry)
-						.map_err(|err| ClientError::Backend(err.to_string()))?;
-				}
-			}
-			handoff = Some(NewAuthoritySet {
-				canon_hash: info.finalized_hash,
-				canon_number: info.finalized_number,
-				set_id: next_id,
-				authorities: next.current_authorities.clone(),
-			});
-			set = next;
-		}
-	}
+	let extract_pq_signal = |header: &Block::Header| {
+		let (delay_kind, change) = match import::find_forced_change_exact::<Block>(header) {
+			Some((median_last_finalized, change)) =>
+				(DelayKind::Best { median_last_finalized }, change),
+			None =>
+				(DelayKind::Finalized, import::find_scheduled_change_exact::<Block>(header)?),
+		};
+		let hash = header.hash();
+		(change.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+			!hard_forks.iter().any(|fork| fork.block.0 == hash))
+		.then_some(PendingChange {
+			next_authorities: change.next_authorities,
+			delay: change.delay,
+			canon_height: *header.number(),
+			canon_hash: hash,
+			delay_kind,
+		})
+	};
 
 	let leaves = futures::executor::block_on(select_chain.leaves())
 		.map_err(|err| ClientError::Backend(err.to_string()))?;
@@ -815,16 +795,57 @@ where
 	};
 	// A reverted voter database must rediscover pending changes, even if the same
 	// header hashes have since been imported again by an older binary.
+	let mut finalized_stop_hash = None;
 	if let Some(previous) = &previous {
-		if previous.finalized == frontier.finalized &&
-			previous.authority_state == frontier.authority_state &&
+		if previous.authority_state == frontier.authority_state &&
 			previous.hard_forks == frontier.hard_forks
 		{
-			frontier.tips.clone_from(&previous.tips);
-			frontier.stale_tips.clone_from(&previous.stale_tips);
+			if previous.finalized == frontier.finalized {
+				finalized_stop_hash = Some(previous.finalized);
+				frontier.tips.clone_from(&previous.tips);
+				frontier.stale_tips.clone_from(&previous.stale_tips);
+			} else if ancestry(&previous.finalized, &frontier.finalized)? {
+				finalized_stop_hash = Some(previous.finalized);
+			}
 		}
 	}
-	let mut signals = scan_recovery_forks::<Block, _>(
+
+	// Scan finalized canonical headers from the finalized tip back to the last recorded
+	// authority set boundary (or previous verified finalized scan point). A legacy v498
+	// node can finalize at or past a PQ scheduled/forced handoff without recognizing its
+	// tagged GRANDPA digest, leaving the classical authority set active in aux.
+	let mut signals = Vec::new();
+	let finalized_floor =
+		set.authority_set_changes.last_block().copied().unwrap_or_else(Zero::zero);
+	if !info.finalized_number.is_zero() {
+		let mut hash = info.finalized_hash;
+		while Some(hash) != finalized_stop_hash {
+			let header = client
+				.header(hash)?
+				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))?;
+			let number = *header.number();
+			if number.is_zero() || number < finalized_floor {
+				break
+			}
+			// Pre-V501 blocks cannot emit PQ GRANDPA digests; stop early when state
+			// confirms the runtime predates PqGrandpaConsensusApi v3. If historical state
+			// is pruned, continue inspecting headers down to the last boundary.
+			if matches!(
+				client
+					.runtime_api()
+					.has_api_with::<dyn PqGrandpaConsensusApi<Block>, _>(hash, |v| v >= 3),
+				Ok(false)
+			) {
+				break
+			}
+			if let Some(signal) = extract_pq_signal(&header) {
+				signals.push(signal);
+			}
+			hash = *header.parent_hash();
+		}
+	}
+
+	let fork_signals = scan_recovery_forks::<Block, _>(
 		&mut frontier,
 		info.finalized_number,
 		leaves,
@@ -833,87 +854,183 @@ where
 				.header(hash)?
 				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))
 		},
-		|header| {
-			let (delay_kind, change) = match import::find_forced_change_exact::<Block>(header) {
-				Some((median_last_finalized, change)) =>
-					(DelayKind::Best { median_last_finalized }, change),
-				None =>
-					(DelayKind::Finalized, import::find_scheduled_change_exact::<Block>(header)?),
-			};
-			let hash = header.hash();
-			(change.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
-				!hard_forks.iter().any(|fork| fork.block.0 == hash))
-			.then_some(PendingChange {
-				next_authorities: change.next_authorities,
-				delay: change.delay,
-				canon_height: *header.number(),
-				canon_hash: hash,
-				delay_kind,
-			})
-		},
+		extract_pq_signal,
 	)?;
-	// A previously scanned forced change may have matured or become canonical since
+	for signal in fork_signals {
+		if !signals.iter().any(|existing| existing.canon_hash == signal.canon_hash) {
+			signals.push(signal);
+		}
+	}
+	// A previously scanned change may have matured, finalized, or become canonical since
 	// the last restart. Its signal header need not be read again to check enactment.
 	for pending in set.pending_changes() {
-		if matches!(pending.delay_kind, DelayKind::Best { .. }) &&
-			pending.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+		if pending.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
 			!hard_forks.iter().any(|fork| fork.block.0 == pending.canon_hash) &&
 			!signals.iter().any(|signal| signal.canon_hash == pending.canon_hash)
 		{
 			signals.push(pending.clone());
 		}
 	}
-	signals.sort_by_key(|signal| signal.canon_height);
-	let mut changed = handoff.is_some();
+	signals.sort_by_key(|signal| (signal.canon_height, signal.effective_number()));
+
+	let mut missing_justifications: Vec<
+		MissingFinalizedJustification<Block::Hash, NumberFor<Block>>,
+	> = aux_schema::load_decode(client, PQ_MISSING_JUSTIFICATIONS_KEY)?.unwrap_or_default();
+	let mut missing_justifications_changed = false;
+	let mut changed = false;
+
 	for signal in signals {
-		if !set.pending_changes().any(|pending| pending.canon_hash == signal.canon_hash) {
-			set.add_pending_change(signal.clone(), &ancestry)
-				.map_err(|err| ClientError::Backend(err.to_string()))?;
-			changed = true;
-		}
-		if let DelayKind::Best { .. } = signal.delay_kind {
-			let height = signal.effective_number();
-			if height <= info.best_number {
-				let hash = client
-					.hash(height)?
-					.ok_or_else(|| ClientError::UnknownBlock(format!("{height:?}")))?;
-				if hash != signal.canon_hash && !ancestry(&signal.canon_hash, &hash)? {
+		match signal.delay_kind {
+			DelayKind::Finalized if signal.effective_number() <= info.finalized_number => {
+				let eff_num = signal.effective_number();
+				let Some(eff_hash) = client.hash(eff_num)? else { continue };
+				if signal.canon_hash != eff_hash && !ancestry(&signal.canon_hash, &eff_hash)? {
 					continue
 				}
-				// A forced handoff has no quorum justification. Confirm the
-				// enacted roster in executed local state before resetting the voter.
-				let enacted = client.runtime_api().pq_grandpa_authorities(hash)
-					.map_err(|err| ClientError::Application(Box::new(err)))?;
-				if enacted != signal.next_authorities {
-					return Err(ClientError::Backend(format!("Forced GRANDPA handoff at {hash:?} differs from executed runtime state")))
+				if authorities::downgrades_authorities(
+					&set.current_authorities,
+					&signal.next_authorities,
+				) {
+					return Err(ClientError::Backend(
+						"Invalid finalized GRANDPA authority set downgrade".into(),
+					))
 				}
-				if let Some((median, next)) = set
-					.apply_forced_changes(hash, height, &ancestry, true, None)
-					.map_err(|err| ClientError::Backend(err.to_string()))?
-				{
-					let canon_number = median.min(info.finalized_number);
-					let canon_hash = client
-						.hash(canon_number)?
-						.ok_or_else(|| ClientError::UnknownBlock(format!("{canon_number:?}")))?;
-					handoff = Some(NewAuthoritySet {
-						canon_hash,
-						canon_number,
-						set_id: next.set_id,
-						authorities: next.current_authorities.clone(),
+				let old_set_id = set.set_id;
+				let old_authorities = set.current_authorities.clone();
+				let next_id = old_set_id
+					.checked_add(1)
+					.ok_or_else(|| ClientError::Backend("GRANDPA set ID overflow".into()))?;
+				let mut history = set.authority_set_changes.clone();
+				history.append(old_set_id, eff_num);
+				let mut next = authorities::AuthoritySet::new(
+					signal.next_authorities.clone(),
+					next_id,
+					fork_tree::ForkTree::new(),
+					Vec::new(),
+					history,
+				)
+				.ok_or_else(|| {
+					ClientError::Backend("Invalid finalized GRANDPA authority set".into())
+				})?;
+				let mut pending = set.pending_changes().cloned().collect::<Vec<_>>();
+				pending.sort_by_key(|change| change.canon_height);
+				for pending in pending {
+					if pending.effective_number() > eff_num &&
+						(pending.canon_hash == eff_hash ||
+							ancestry(&eff_hash, &pending.canon_hash)? ||
+							ancestry(&pending.canon_hash, &eff_hash)?)
+					{
+						next.add_pending_change(pending, &ancestry)
+							.map_err(|err| ClientError::Backend(err.to_string()))?;
+					}
+				}
+				let has_grandpa_justification = client
+					.stored_justifications(eff_hash)?
+					.is_some_and(|justifications| {
+						justifications.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID).is_some()
 					});
-					set = next;
+				if !has_grandpa_justification &&
+					!missing_justifications.iter().any(|entry| entry.hash == eff_hash)
+				{
+					missing_justifications.push(MissingFinalizedJustification {
+						hash: eff_hash,
+						number: eff_num,
+						set_id: old_set_id,
+						authorities: old_authorities,
+					});
+					missing_justifications_changed = true;
+				}
+				handoff = Some(NewAuthoritySet {
+					canon_hash: info.finalized_hash,
+					canon_number: info.finalized_number,
+					set_id: next_id,
+					authorities: next.current_authorities.clone(),
+				});
+				set = next;
+				changed = true;
+			},
+			DelayKind::Finalized => {
+				if !set.pending_changes().any(|pending| pending.canon_hash == signal.canon_hash) {
+					set.add_pending_change(signal, &ancestry)
+						.map_err(|err| ClientError::Backend(err.to_string()))?;
 					changed = true;
 				}
-			}
+			},
+			DelayKind::Best { .. } => {
+				if !set.pending_changes().any(|pending| pending.canon_hash == signal.canon_hash) {
+					set.add_pending_change(signal.clone(), &ancestry)
+						.map_err(|err| ClientError::Backend(err.to_string()))?;
+					changed = true;
+				}
+				let height = signal.effective_number();
+				if height <= info.best_number {
+					let hash = client
+						.hash(height)?
+						.ok_or_else(|| ClientError::UnknownBlock(format!("{height:?}")))?;
+					if hash != signal.canon_hash && !ancestry(&signal.canon_hash, &hash)? {
+						continue
+					}
+					// A forced handoff has no quorum justification. Cross-check the enacted
+					// roster in executed local state when that state is still retained; on
+					// state-pruning nodes, fall back to the locally executed canonical header
+					// digest rather than aborting startup.
+					match client.runtime_api().pq_grandpa_authorities(hash) {
+						Ok(enacted) if enacted != signal.next_authorities =>
+							return Err(ClientError::Backend(format!(
+								"Forced GRANDPA handoff at {hash:?} differs from executed runtime state"
+							))),
+						Ok(_) => {},
+						Err(err) => {
+							log::warn!(
+								target: LOG_TARGET,
+								"Unable to cross-check forced GRANDPA handoff at #{height} ({hash:?}) against historical runtime state ({err}); proceeding with locally executed header digest"
+							);
+						},
+					}
+					match set.apply_forced_changes(hash, height, &ancestry, true, None) {
+						Ok(Some((median, next))) => {
+							let canon_number = median.min(info.finalized_number);
+							let canon_hash = client
+								.hash(canon_number)?
+								.ok_or_else(|| {
+									ClientError::UnknownBlock(format!("{canon_number:?}"))
+								})?;
+							handoff = Some(NewAuthoritySet {
+								canon_hash,
+								canon_number,
+								set_id: next.set_id,
+								authorities: next.current_authorities.clone(),
+							});
+							set = next;
+							changed = true;
+						},
+						Ok(None) => {},
+						Err(authorities::Error::ForcedAuthoritySetChangeDependencyUnsatisfied(
+							dep,
+						)) => {
+							log::warn!(
+								target: LOG_TARGET,
+								"Deferring forced GRANDPA handoff at #{height} ({hash:?}) until pending standard change at #{dep} is finalized"
+							);
+						},
+						Err(err) => return Err(ClientError::Backend(err.to_string())),
+					}
+				}
+			},
 		}
 	}
-	use codec::Encode;
+
 	if changed {
 		frontier.authority_state = sp_core::blake2_256(&set.encode_for_aux());
 		let encoded = frontier.encode();
+		let encoded_missing =
+			missing_justifications_changed.then(|| missing_justifications.encode());
 		aux_schema::update_authority_set::<Block, _, _>(&set, handoff.as_ref(), |values| {
 			let mut values = values.to_vec();
 			values.push((PQ_SCAN_KEY, &encoded));
+			if let Some(ref missing_bytes) = encoded_missing {
+				values.push((PQ_MISSING_JUSTIFICATIONS_KEY, missing_bytes));
+			}
 			client.insert_aux(&values, None)
 		})?;
 		if let Some(handoff) = handoff {
@@ -926,9 +1043,16 @@ where
 		}
 		*persistent.authority_set.inner() = set;
 		persistent.authority_set.sync_pq_grandpa_activation();
-		info!(target: LOG_TARGET, "Recovered GRANDPA authority changes from unfinalized local headers");
-	} else if previous.as_ref() != Some(&frontier) {
-		client.insert_aux(&[(PQ_SCAN_KEY, frontier.encode().as_slice())], None)?;
+		info!(target: LOG_TARGET, "Recovered GRANDPA authority changes from local headers");
+	} else if missing_justifications_changed || previous.as_ref() != Some(&frontier) {
+		let encoded = frontier.encode();
+		let encoded_missing =
+			missing_justifications_changed.then(|| missing_justifications.encode());
+		let mut values = vec![(PQ_SCAN_KEY, encoded.as_slice())];
+		if let Some(ref missing_bytes) = encoded_missing {
+			values.push((PQ_MISSING_JUSTIFICATIONS_KEY, missing_bytes.as_slice()));
+		}
+		client.insert_aux(&values, None)?;
 	}
 	Ok(())
 }

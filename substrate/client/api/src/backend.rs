@@ -285,6 +285,25 @@ pub trait Finalizer<Block: BlockT, B: Backend<Block>> {
 		justification: Option<Justification>,
 		notify: bool,
 	) -> sp_blockchain::Result<()>;
+
+	/// Return stored justifications for `block`, if any.
+	fn stored_justifications(
+		&self,
+		_block: Block::Hash,
+	) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
+		Ok(None)
+	}
+
+	/// Append a justification to an already-finalized block.
+	fn append_justification(
+		&self,
+		_block: Block::Hash,
+		_justification: Justification,
+	) -> sp_blockchain::Result<()> {
+		Err(sp_blockchain::Error::Backend(
+			"append_justification is not implemented for this finalizer".into(),
+		))
+	}
 }
 
 /// Provides access to an auxiliary database.

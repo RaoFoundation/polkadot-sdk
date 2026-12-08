@@ -162,15 +162,25 @@ impl TestNetFactory for GrandpaTestNet {
 pub(crate) struct TestApi {
 	genesis_authorities: AuthorityList,
 	pq_grandpa_from_set_id: Option<SetId>,
+	fail_pq_grandpa_authorities: bool,
 }
 
 impl TestApi {
 	pub fn new(genesis_authorities: AuthorityList) -> Self {
-		TestApi { genesis_authorities, pq_grandpa_from_set_id: None }
+		TestApi {
+			genesis_authorities,
+			pq_grandpa_from_set_id: None,
+			fail_pq_grandpa_authorities: false,
+		}
 	}
 
 	pub fn with_pq_grandpa_from_set_id(mut self, set_id: Option<SetId>) -> Self {
 		self.pq_grandpa_from_set_id = set_id;
+		self
+	}
+
+	pub fn with_pruned_pq_grandpa_state(mut self) -> Self {
+		self.fail_pq_grandpa_authorities = true;
 		self
 	}
 }
@@ -221,8 +231,15 @@ sp_api::mock_impl_runtime_apis! {
 			self.inner.pq_grandpa_from_set_id
 		}
 
-		fn pq_grandpa_authorities(&self) -> AuthorityList {
-			self.inner.genesis_authorities.clone()
+		#[advanced]
+		fn pq_grandpa_authorities(
+			&self,
+			_at: <Block as BlockT>::Hash,
+		) -> Result<AuthorityList, sp_api::ApiError> {
+			if self.inner.fail_pq_grandpa_authorities {
+				return Err(sp_api::ApiError::UnknownBlock("pruned historical state".into()))
+			}
+			Ok(self.inner.genesis_authorities.clone())
 		}
 	}
 }
@@ -3992,4 +4009,533 @@ async fn initial_forced_pq_activation_advances_finality_past_pre_activation_cano
 		assert_eq!(set.set_id, 1);
 		assert_eq!(set.current_authorities, ml_set);
 	}
+}
+
+// PROTECTED_REGRESSION: startup recovers a forced PQ handoff signaled at the finalized tip;
+// changes require explicit human approval.
+#[tokio::test]
+async fn late_upgrade_recovers_forced_handoff_at_finalized_tip() {
+	use sc_client_api::backend::Finalizer;
+	let initial = make_ids(&[Ed25519Keyring::Alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq = AuthorityId::new(scheme, scheme.public_from_seed(&[11; 32]).unwrap()).unwrap();
+	let forced_set = vec![(pq, 1)];
+	let mut net = GrandpaTestNet::new(TestApi::new(initial), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+	let mut builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(client.info().genesis_hash)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	builder
+		.push_storage_change(b":pq_grandpa_authorities".to_vec(), Some(forced_set.encode()))
+		.unwrap();
+	add_forced_change(
+		&mut builder,
+		0,
+		ScheduledChange { next_authorities: forced_set.clone(), delay: 0 },
+	);
+	let block = builder.build().unwrap().block;
+	let handoff = block.header.hash();
+	let mut params = BlockImportParams::new(BlockOrigin::File, block.header);
+	params.body = Some(block.extrinsics);
+	params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params).await.unwrap();
+	client.finalize_block(handoff, None, true).unwrap();
+
+	for _ in 0..2 {
+		let (_, _, link) = net.make_block_import(peer.clone());
+		assert_eq!(
+			link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+			(1, forced_set.clone()),
+		);
+	}
+}
+
+// PROTECTED_REGRESSION: startup recovers ordinary and forced PQ handoffs signaled below the
+// finalized tip when a legacy database finalized past the signaling block; changes require
+// explicit human approval.
+#[tokio::test]
+async fn late_upgrade_recovers_ordinary_and_forced_handoffs_below_finalized_tip() {
+	use sc_client_api::backend::Finalizer;
+	let alice = Ed25519Keyring::Alice;
+	let initial = make_ids(&[alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq_a = AuthorityId::new(scheme, scheme.public_from_seed(&[12; 32]).unwrap()).unwrap();
+	let pq_b = AuthorityId::new(scheme, scheme.public_from_seed(&[13; 32]).unwrap()).unwrap();
+	let mixed = vec![(initial[0].0.clone(), 3), (pq_a, 1)];
+	let full_pq = vec![(pq_b, 1)];
+
+	// 1. Ordinary zero-delay handoff below finalized tip (finalized past block #1 to #3).
+	{
+		let mut net = GrandpaTestNet::new(TestApi::new(initial.clone()), 1, 0);
+		let peer = net.peer(0).client().clone();
+		let client = peer.as_client();
+		let mut builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.info().genesis_hash)
+			.fetch_parent_block_number(&*client)
+			.unwrap()
+			.build()
+			.unwrap();
+		add_scheduled_change(
+			&mut builder,
+			ScheduledChange { next_authorities: mixed.clone(), delay: 0 },
+		);
+		let b1 = builder.build().unwrap().block;
+		let mut parent = b1.header.hash();
+		let mut params = BlockImportParams::new(BlockOrigin::File, b1.header);
+		params.body = Some(b1.extrinsics);
+		params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		(&*client).import_block(params).await.unwrap();
+		for _ in 2..=3 {
+			let b = BlockBuilderBuilder::new(&*client)
+				.on_parent_block(parent)
+				.fetch_parent_block_number(&*client)
+				.unwrap()
+				.build()
+				.unwrap()
+				.build()
+				.unwrap()
+				.block;
+			parent = b.header.hash();
+			let mut params = BlockImportParams::new(BlockOrigin::File, b.header);
+			params.body = Some(b.extrinsics);
+			params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+			(&*client).import_block(params).await.unwrap();
+		}
+		client.finalize_block(parent, None, true).unwrap();
+		assert_eq!(client.info().finalized_number, 3);
+
+		let (_, _, link) = net.make_block_import(peer.clone());
+		assert_eq!(
+			link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+			(1, mixed.clone()),
+		);
+	}
+
+	// 2. Ordinary delayed handoff signaled at finalized block #1 (delay=3, eff=#4),
+	//    with finalized tip at #2 and best block at #4.
+	{
+		let mut net = GrandpaTestNet::new(TestApi::new(initial.clone()), 1, 0);
+		let peer = net.peer(0).client().clone();
+		let client = peer.as_client();
+		let mut builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.info().genesis_hash)
+			.fetch_parent_block_number(&*client)
+			.unwrap()
+			.build()
+			.unwrap();
+		add_scheduled_change(
+			&mut builder,
+			ScheduledChange { next_authorities: mixed.clone(), delay: 3 },
+		);
+		let b1 = builder.build().unwrap().block;
+		let mut parent = b1.header.hash();
+		let mut params = BlockImportParams::new(BlockOrigin::File, b1.header);
+		params.body = Some(b1.extrinsics);
+		params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		(&*client).import_block(params).await.unwrap();
+		let mut h2 = parent;
+		let mut h4 = parent;
+		for n in 2..=4 {
+			let b = BlockBuilderBuilder::new(&*client)
+				.on_parent_block(parent)
+				.fetch_parent_block_number(&*client)
+				.unwrap()
+				.build()
+				.unwrap()
+				.build()
+				.unwrap()
+				.block;
+			parent = b.header.hash();
+			if n == 2 {
+				h2 = parent;
+			}
+			if n == 4 {
+				h4 = parent;
+			}
+			let mut params = BlockImportParams::new(BlockOrigin::File, b.header);
+			params.body = Some(b.extrinsics);
+			params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+			(&*client).import_block(params).await.unwrap();
+		}
+		client.finalize_block(h2, None, true).unwrap();
+		let (_, just, link) = net.make_block_import(peer.clone());
+		assert_eq!(
+			link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+			(0, initial.clone()),
+		);
+		assert_eq!(just.unwrap().on_start().await, vec![(h4, 4)]);
+	}
+
+	// 3. Forced handoff signaled at block #1 below finalized tip #3.
+	{
+		let mut net = GrandpaTestNet::new(TestApi::new(initial), 1, 0);
+		let peer = net.peer(0).client().clone();
+		let client = peer.as_client();
+		let mut builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.info().genesis_hash)
+			.fetch_parent_block_number(&*client)
+			.unwrap()
+			.build()
+			.unwrap();
+		builder
+			.push_storage_change(b":pq_grandpa_authorities".to_vec(), Some(full_pq.encode()))
+			.unwrap();
+		add_forced_change(
+			&mut builder,
+			0,
+			ScheduledChange { next_authorities: full_pq.clone(), delay: 0 },
+		);
+		let b1 = builder.build().unwrap().block;
+		let mut parent = b1.header.hash();
+		let mut params = BlockImportParams::new(BlockOrigin::File, b1.header);
+		params.body = Some(b1.extrinsics);
+		params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		(&*client).import_block(params).await.unwrap();
+		for _ in 2..=3 {
+			let b = BlockBuilderBuilder::new(&*client)
+				.on_parent_block(parent)
+				.fetch_parent_block_number(&*client)
+				.unwrap()
+				.build()
+				.unwrap()
+				.build()
+				.unwrap()
+				.block;
+			parent = b.header.hash();
+			let mut params = BlockImportParams::new(BlockOrigin::File, b.header);
+			params.body = Some(b.extrinsics);
+			params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+			(&*client).import_block(params).await.unwrap();
+		}
+		client.finalize_block(parent, None, true).unwrap();
+		let (_, _, link) = net.make_block_import(peer.clone());
+		assert_eq!(
+			link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+			(1, full_pq),
+		);
+	}
+}
+
+// PROTECTED_REGRESSION: a missed forced PQ handoff that depends on an unfinalized missed
+// scheduled predecessor does not abort startup and enacts once the predecessor finalizes;
+// changes require explicit human approval.
+#[tokio::test]
+async fn late_upgrade_defers_forced_handoff_until_scheduled_predecessor_finalizes() {
+	let alice = Ed25519Keyring::Alice;
+	let initial = make_ids(&[alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq_a = AuthorityId::new(scheme, scheme.public_from_seed(&[14; 32]).unwrap()).unwrap();
+	let pq_b = AuthorityId::new(scheme, scheme.public_from_seed(&[15; 32]).unwrap()).unwrap();
+	let scheduled_set = vec![(initial[0].0.clone(), 3), (pq_a, 1)];
+	let forced_set = vec![(pq_b, 1)];
+
+	let mut net = GrandpaTestNet::new(TestApi::new(initial.clone()), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+
+	// Block #1: scheduled PQ handoff (delay=0, eff=#1), unfinalized.
+	let mut builder1 = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(client.info().genesis_hash)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	add_scheduled_change(
+		&mut builder1,
+		ScheduledChange { next_authorities: scheduled_set.clone(), delay: 0 },
+	);
+	let b1 = builder1.build().unwrap().block;
+	let h1 = b1.header.hash();
+	let mut params1 = BlockImportParams::new(BlockOrigin::File, b1.header);
+	params1.body = Some(b1.extrinsics);
+	params1.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params1).await.unwrap();
+
+	// Block #2: forced PQ handoff (delay=0, median_last_finalized=1, eff=#2), depends on #1.
+	let mut builder2 = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(h1)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	builder2
+		.push_storage_change(b":pq_grandpa_authorities".to_vec(), Some(forced_set.encode()))
+		.unwrap();
+	add_forced_change(
+		&mut builder2,
+		1,
+		ScheduledChange { next_authorities: forced_set.clone(), delay: 0 },
+	);
+	let b2 = builder2.build().unwrap().block;
+	let mut params2 = BlockImportParams::new(BlockOrigin::File, b2.header);
+	params2.body = Some(b2.extrinsics);
+	params2.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params2).await.unwrap();
+
+	// Startup must NOT abort; it keeps set 0 active and requests #1's justification.
+	let (_, just, link) = net.make_block_import(peer.clone());
+	let mut just = just.unwrap();
+	assert_eq!(
+		link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+		(0, initial),
+	);
+	assert_eq!(just.on_start().await, vec![(h1, 1)]);
+
+	// Importing #1's set-0 justification finalizes #1 (enacting set 1) and immediately
+	// enacts the deferred forced handoff at #2 (advancing to set 2).
+	let vote = finality_grandpa::Precommit { target_hash: h1, target_number: 1 };
+	let payload = sp_consensus_grandpa::localized_payload(
+		1,
+		0,
+		&finality_grandpa::Message::Precommit(vote.clone()),
+	);
+	let commit = finality_grandpa::Commit {
+		target_hash: h1,
+		target_number: 1,
+		precommits: vec![finality_grandpa::SignedPrecommit {
+			precommit: vote,
+			signature: alice.sign(&payload).into(),
+			id: alice.public().into(),
+		}],
+	};
+	let proof = GrandpaJustification::from_commit(&client, 1, commit)
+		.unwrap()
+		.encode_with_legacy();
+	just.import_justification(h1, 1, (GRANDPA_ENGINE_ID, proof)).await.unwrap();
+
+	assert_eq!(
+		link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+		(2, forced_set),
+	);
+}
+
+// PROTECTED_REGRESSION: missing/pruned historical runtime state at forced enactment does not
+// abort startup during PQ GRANDPA recovery; changes require explicit human approval.
+#[tokio::test]
+async fn late_upgrade_recovers_forced_handoff_when_historical_state_is_pruned() {
+	struct PrunedRuntimeClient<C> {
+		inner: Arc<C>,
+		api: TestApi,
+	}
+	impl<C: AuxStore> AuxStore for PrunedRuntimeClient<C> {
+		fn insert_aux<
+			'a,
+			'b: 'a,
+			'c: 'a,
+			I: IntoIterator<Item = &'a (&'c [u8], &'c [u8])>,
+			D: IntoIterator<Item = &'a &'b [u8]>,
+		>(
+			&self,
+			insert: I,
+			delete: D,
+		) -> sp_blockchain::Result<()> {
+			self.inner.insert_aux(insert, delete)
+		}
+		fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+			self.inner.get_aux(key)
+		}
+	}
+	impl<BE: Backend<Block>, C: Finalizer<Block, BE>> Finalizer<Block, BE> for PrunedRuntimeClient<C> {
+		fn apply_finality(
+			&self,
+			operation: &mut sc_client_api::ClientImportOperation<Block, BE>,
+			block: Hash,
+			justification: Option<sp_runtime::Justification>,
+			notify: bool,
+		) -> sp_blockchain::Result<()> {
+			self.inner.apply_finality(operation, block, justification, notify)
+		}
+		fn finalize_block(
+			&self,
+			block: Hash,
+			justification: Option<sp_runtime::Justification>,
+			notify: bool,
+		) -> sp_blockchain::Result<()> {
+			self.inner.finalize_block(block, justification, notify)
+		}
+		fn stored_justifications(
+			&self,
+			block: Hash,
+		) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
+			self.inner.stored_justifications(block)
+		}
+		fn append_justification(
+			&self,
+			block: Hash,
+			justification: sp_runtime::Justification,
+		) -> sp_blockchain::Result<()> {
+			self.inner.append_justification(block, justification)
+		}
+	}
+	impl<C: HeaderBackend<Block>> HeaderBackend<Block> for PrunedRuntimeClient<C> {
+		fn header(&self, hash: Hash) -> sp_blockchain::Result<Option<<Block as BlockT>::Header>> {
+			self.inner.header(hash)
+		}
+		fn info(&self) -> sp_blockchain::Info<Block> {
+			self.inner.info()
+		}
+		fn status(&self, hash: Hash) -> sp_blockchain::Result<sp_blockchain::BlockStatus> {
+			self.inner.status(hash)
+		}
+		fn number(&self, hash: Hash) -> sp_blockchain::Result<Option<BlockNumber>> {
+			self.inner.number(hash)
+		}
+		fn hash(&self, number: BlockNumber) -> sp_blockchain::Result<Option<Hash>> {
+			self.inner.hash(number)
+		}
+	}
+	impl<C: HeaderMetadata<Block, Error = ClientError>> HeaderMetadata<Block>
+		for PrunedRuntimeClient<C>
+	{
+		type Error = ClientError;
+		fn header_metadata(
+			&self,
+			hash: Hash,
+		) -> Result<sp_blockchain::CachedHeaderMetadata<Block>, Self::Error> {
+			self.inner.header_metadata(hash)
+		}
+		fn insert_header_metadata(
+			&self,
+			hash: Hash,
+			header_metadata: sp_blockchain::CachedHeaderMetadata<Block>,
+		) {
+			self.inner.insert_header_metadata(hash, header_metadata)
+		}
+		fn remove_header_metadata(&self, hash: Hash) {
+			self.inner.remove_header_metadata(hash)
+		}
+	}
+	impl<C> ProvideRuntimeApi<Block> for PrunedRuntimeClient<C> {
+		type Api = RuntimeApi;
+		fn runtime_api(&self) -> ApiRef<'_, Self::Api> {
+			self.api.runtime_api()
+		}
+	}
+
+	let initial = make_ids(&[Ed25519Keyring::Alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq = AuthorityId::new(scheme, scheme.public_from_seed(&[16; 32]).unwrap()).unwrap();
+	let forced_set = vec![(pq, 1)];
+	let mut net = GrandpaTestNet::new(TestApi::new(initial.clone()), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+
+	let mut builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(client.info().genesis_hash)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	add_forced_change(
+		&mut builder,
+		0,
+		ScheduledChange { next_authorities: forced_set.clone(), delay: 0 },
+	);
+	let block = builder.build().unwrap().block;
+	let mut params = BlockImportParams::new(BlockOrigin::File, block.header);
+	params.body = Some(block.extrinsics);
+	params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params).await.unwrap();
+
+	let wrapped = PrunedRuntimeClient {
+		inner: client.clone(),
+		api: TestApi::new(initial.clone()).with_pruned_pq_grandpa_state(),
+	};
+	let mut persistent = aux_schema::load_persistent(
+		&*client,
+		client.info().genesis_hash,
+		0,
+		|| Ok(initial.clone()),
+	)
+	.unwrap();
+	let select_chain = sc_consensus::LongestChain::new(peer.as_backend());
+	recover_missed_pq_changes::<Block, _, _, _>(&wrapped, &select_chain, &[], &mut persistent)
+		.unwrap();
+	assert_eq!(persistent.authority_set.current_authority_list(), (1, forced_set));
+}
+
+// PROTECTED_REGRESSION: when recovery advances over an already-finalized ordinary PQ handoff
+// lacking a stored GRANDPA justification, the node requests, verifies, and persists that
+// justification so finality proofs can be served across the boundary; changes require explicit
+// human approval.
+#[tokio::test]
+async fn recovered_finalized_handoff_backfills_missing_justification_for_finality_proofs() {
+	use sc_client_api::backend::Finalizer;
+	let alice = Ed25519Keyring::Alice;
+	let initial = make_ids(&[alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq = AuthorityId::new(scheme, scheme.public_from_seed(&[17; 32]).unwrap()).unwrap();
+	let mixed = vec![(initial[0].0.clone(), 3), (pq, 1)];
+	let mut net = GrandpaTestNet::new(TestApi::new(initial), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+
+	let mut builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(client.info().genesis_hash)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	add_scheduled_change(
+		&mut builder,
+		ScheduledChange { next_authorities: mixed.clone(), delay: 0 },
+	);
+	let b1 = builder.build().unwrap().block;
+	let h1 = b1.header.hash();
+	let mut params1 = BlockImportParams::new(BlockOrigin::File, b1.header);
+	params1.body = Some(b1.extrinsics);
+	params1.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params1).await.unwrap();
+	// Simulate legacy v498 finalizing the handoff block without retaining its justification.
+	client.finalize_block(h1, None, true).unwrap();
+	assert!(client.stored_justifications(h1).unwrap().is_none());
+
+	let (_, just, link) = net.make_block_import(peer.clone());
+	let mut just = just.unwrap();
+	assert_eq!(
+		link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+		(1, mixed),
+	);
+	// on_start() must request the missing boundary justification for (h1, 1).
+	assert_eq!(just.on_start().await, vec![(h1, 1)]);
+
+	// A bogus justification must be rejected and keep the request active.
+	assert!(just.import_justification(h1, 1, (GRANDPA_ENGINE_ID, vec![0xde, 0xad])).await.is_err());
+	assert_eq!(just.on_start().await, vec![(h1, 1)]);
+
+	// A valid outgoing set-0 justification must be verified, persisted, and cleared from on_start.
+	let vote = finality_grandpa::Precommit { target_hash: h1, target_number: 1 };
+	let payload = sp_consensus_grandpa::localized_payload(
+		1,
+		0,
+		&finality_grandpa::Message::Precommit(vote.clone()),
+	);
+	let commit = finality_grandpa::Commit {
+		target_hash: h1,
+		target_number: 1,
+		precommits: vec![finality_grandpa::SignedPrecommit {
+			precommit: vote,
+			signature: alice.sign(&payload).into(),
+			id: alice.public().into(),
+		}],
+	};
+	let proof = GrandpaJustification::from_commit(&client, 1, commit)
+		.unwrap()
+		.encode_with_legacy();
+	just.import_justification(h1, 1, (GRANDPA_ENGINE_ID, proof)).await.unwrap();
+
+	assert!(just.on_start().await.is_empty());
+	assert!(client
+		.stored_justifications(h1)
+		.unwrap()
+		.is_some_and(|j| j.get(GRANDPA_ENGINE_ID).is_some()));
+
+	// FinalityProofProvider can now serve a finality proof for block #1!
+	let shared_set = link.lock().as_ref().unwrap().shared_authority_set().clone();
+	let provider = FinalityProofProvider::new(peer.as_backend(), Some(shared_set));
+	assert!(provider.prove_finality(1).unwrap().is_some());
 }

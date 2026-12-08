@@ -16,7 +16,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use codec::{Decode, DecodeAll};
+use codec::{Decode, DecodeAll, Encode};
+use finality_grandpa::voter_set::VoterSet;
 use log::debug;
 use parking_lot::Mutex;
 use std::{
@@ -139,6 +140,39 @@ where
 							out.push((header.hash(), *header.number()));
 						}
 					}
+				}
+			}
+		}
+
+		// Also request any boundary justifications missing for already-finalized ordinary
+		// PQ handoffs recovered from a legacy database so this node can serve finality
+		// and warp proofs across the transition.
+		if let Ok(Some(mut missing)) = crate::aux_schema::load_decode::<
+			_,
+			Vec<crate::MissingFinalizedJustification<Block::Hash, NumberFor<Block>>>,
+		>(&*self.inner, crate::PQ_MISSING_JUSTIFICATIONS_KEY)
+		{
+			let before_len = missing.len();
+			missing.retain(|entry| {
+				!matches!(
+					self.inner.stored_justifications(entry.hash),
+					Ok(Some(justifications)) if justifications.get(GRANDPA_ENGINE_ID).is_some()
+				)
+			});
+			if missing.len() != before_len {
+				let _ = if missing.is_empty() {
+					self.inner.insert_aux(&[], &[crate::PQ_MISSING_JUSTIFICATIONS_KEY])
+				} else {
+					let encoded = missing.encode();
+					self.inner.insert_aux(
+						&[(crate::PQ_MISSING_JUSTIFICATIONS_KEY, encoded.as_slice())],
+						&[],
+					)
+				};
+			}
+			for entry in missing {
+				if !out.iter().any(|(h, _)| h == &entry.hash) {
+					out.push((entry.hash, entry.number));
 				}
 			}
 		}
@@ -1007,6 +1041,69 @@ where
 			// meantime we'll just drop the justification, since this is only used for BEEFY which
 			// is still WIP.
 			return Ok(())
+		}
+
+		if !enacts_change {
+			if let Ok(Some(mut missing)) = crate::aux_schema::load_decode::<
+				_,
+				Vec<crate::MissingFinalizedJustification<Block::Hash, NumberFor<Block>>>,
+			>(&*self.inner, crate::PQ_MISSING_JUSTIFICATIONS_KEY)
+			{
+				if let Some(pos) =
+					missing.iter().position(|entry| entry.hash == hash && entry.number == number)
+				{
+					let entry = &missing[pos];
+					let already_present = self
+						.inner
+						.stored_justifications(hash)
+						.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+						.is_some_and(|justifications| {
+							justifications.get(GRANDPA_ENGINE_ID).is_some()
+						});
+					if !already_present {
+						let voters = VoterSet::new(entry.authorities.clone()).ok_or_else(|| {
+							ConsensusError::ClientImport(
+								"Invalid recovered GRANDPA authority set for missing justification"
+									.into(),
+							)
+						})?;
+						let activation =
+							crate::authorities::pq_activation_for_voters(entry.set_id, &voters);
+						if !activation.is_available() {
+							return Err(ConsensusError::ClientImport(
+								"Cannot verify recovered GRANDPA justification for invalid authority set"
+									.into(),
+							));
+						}
+						let verified = GrandpaJustification::<Block>::decode_and_verify_finalizes_with_activation(
+							&justification.1,
+							(hash, number),
+							entry.set_id,
+							&voters,
+							activation.value(),
+						)
+							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+						self.inner
+							.append_justification(
+								hash,
+								(GRANDPA_ENGINE_ID, verified.encode_with_legacy()),
+							)
+							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+					}
+					missing.remove(pos);
+					let aux_res = if missing.is_empty() {
+						self.inner.insert_aux(&[], &[crate::PQ_MISSING_JUSTIFICATIONS_KEY])
+					} else {
+						let encoded = missing.encode();
+						self.inner.insert_aux(
+							&[(crate::PQ_MISSING_JUSTIFICATIONS_KEY, encoded.as_slice())],
+							&[],
+						)
+					};
+					aux_res.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+					return Ok(())
+				}
+			}
 		}
 
 		let (set_id, voters, activation) = self.authority_set.current_set_and_activation();
