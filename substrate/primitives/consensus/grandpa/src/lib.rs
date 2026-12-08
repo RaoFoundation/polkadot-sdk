@@ -749,7 +749,10 @@ where
 {
 	localized_payload_with_buffer(round, set_id, message, buf);
 
-	let valid = verify_signature(buf, id, signature, set_id, activation);
+	// Membership and voting weight come from the voter set. In a mixed set,
+	// an authorized legacy voter continues using its ordinary Ed25519 key.
+	let signer_activation = if id.legacy_bytes().is_some() { None } else { activation };
+	let valid = verify_signature(buf, id, signature, set_id, signer_activation);
 
 	if !valid {
 		let log_target = if cfg!(feature = "std") { CLIENT_LOG_TARGET } else { RUNTIME_LOG_TARGET };

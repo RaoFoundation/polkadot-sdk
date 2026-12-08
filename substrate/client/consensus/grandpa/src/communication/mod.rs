@@ -886,7 +886,13 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 							self.round, target_hash,
 						);
 						self.pending_slh_signature = false;
-						let signed = signed?;
+						let signed = match signed {
+							Ok(signed) => signed,
+							Err(err) => {
+								log::error!(target: LOG_TARGET, "Skipping GRANDPA vote in set {}, round {} for {:?}: {err}", self.set_id, self.round, target_hash);
+								continue
+							},
+						};
 						self.announce_signed(signed.clone(), target_hash);
 						self.sender.start_send(signed).map_err(|e| {
 							Error::Network(format!(
@@ -895,10 +901,10 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 							))
 						})?;
 					},
-					Poll::Ready(None) =>
-						return Poll::Ready(Err(Error::Signing(
-							"GRANDPA SLH signing worker stopped".into(),
-						))),
+					Poll::Ready(None) => {
+						self.pending_slh_signature = false;
+						log::error!(target: LOG_TARGET, "GRANDPA signing response channel closed in round {}; skipping vote", self.round);
+					},
 					Poll::Pending => return Poll::Pending,
 				}
 			}
@@ -944,15 +950,15 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 			return Ok(())
 		}
 		if !self.pq_grandpa_from_set_id.is_available() {
-			return Err(Error::Signing(
-				"Cannot sign GRANDPA vote while PQ activation is unavailable".into(),
-			))
+			log::error!(target: LOG_TARGET, "Skipping GRANDPA vote in set {} because the signing scheme is unavailable", self.set_id);
+			return Ok(())
 		}
 
-		if sp_consensus_grandpa::slh_grandpa_enabled(
-			self.set_id,
-			self.pq_grandpa_from_set_id.value(),
-		) {
+		if keystore.local_id().scheme().is_some() &&
+			sp_consensus_grandpa::slh_grandpa_enabled(
+				self.set_id,
+				self.pq_grandpa_from_set_id.value(),
+			) {
 			let request = SigningRequest {
 				keystore: keystore.keystore(),
 				message: msg,
@@ -966,31 +972,34 @@ impl<Block: BlockT> Sink<Message<Block::Header>> for OutgoingMessages<Block> {
 				self.round,
 				request.message.target().0,
 			);
-			self.pending_slh_signature = true;
-			let worker = ensure_pq_signing_worker(&self.pq_signer)?;
+			let worker = match ensure_pq_signing_worker(&self.pq_signer) {
+				Ok(worker) => worker,
+				Err(err) => {
+					log::error!(target: LOG_TARGET, "Cannot start GRANDPA signing worker; skipping vote in round {}: {err}", self.round);
+					return Ok(())
+				},
+			};
 			let job = PqSigningJob { request, response_tx: self.signing_response_tx.clone() };
 			if worker.send(job).is_err() {
-				self.pending_slh_signature = false;
 				*self.pq_signer.lock() = None;
-				return Err(Error::Signing("GRANDPA PQ signing worker stopped".into()));
+				log::error!(target: LOG_TARGET, "GRANDPA signing worker stopped; skipping vote in round {}", self.round);
+			} else {
+				self.pending_slh_signature = true;
 			}
 			return Ok(())
 		}
 
 		let target_hash = *(msg.target().0);
-		let signed = sp_consensus_grandpa::sign_message(
+		let Some(signed) = sp_consensus_grandpa::sign_message(
 			keystore.keystore(),
 			msg,
 			keystore.local_id().clone(),
 			self.round,
 			self.set_id,
-		)
-		.ok_or_else(|| {
-			Error::Signing(format!(
-				"Failed to sign GRANDPA vote for round {} targeting {:?}",
-				self.round, target_hash
-			))
-		})?;
+		) else {
+			log::error!(target: LOG_TARGET, "Cannot sign GRANDPA vote in set {}, round {} for {:?}; skipping vote", self.set_id, self.round, target_hash);
+			return Ok(())
+		};
 		self.announce_signed(signed.clone(), target_hash);
 		self.sender
 			.start_send(signed)

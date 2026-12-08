@@ -1012,8 +1012,7 @@ where
 		let (set_id, voters, activation) = self.authority_set.current_set_and_activation();
 		if !activation.is_available() {
 			return Err(ConsensusError::ClientImport(
-				"Cannot verify GRANDPA justification for invalid mixed or empty authority set"
-					.into(),
+				"Cannot verify GRANDPA justification for invalid authority set".into(),
 			));
 		}
 

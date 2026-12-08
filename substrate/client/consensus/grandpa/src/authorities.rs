@@ -50,34 +50,27 @@ impl PqGrandpaActivation {
 	}
 }
 
-/// Classify a GRANDPA authority list as PQ (`Ok(true)`) or legacy Ed25519 (`Ok(false)`),
-/// rejecting empty, zero-weight, or mixed legacy/PQ sets.
+/// Any PQ member requires the tagged wire codec for the entire voter set.
+/// Each member still signs with the scheme identified by its authority ID.
 pub(crate) fn authorities_use_pq(authorities: &[(AuthorityId, u64)]) -> Result<bool, ()> {
 	if authorities.is_empty() || authorities.iter().any(|(_, w)| *w == 0) {
 		return Err(());
 	}
-	let mut saw_legacy = false;
-	let mut saw_pq = false;
-	for (id, _) in authorities {
-		match id {
-			AuthorityId::Legacy(_) => saw_legacy = true,
-			AuthorityId::Pq { .. } => saw_pq = true,
-		}
-	}
-	if saw_legacy && saw_pq {
-		return Err(());
-	}
-	Ok(saw_pq)
+	Ok(authorities.iter().any(|(id, _)| id.scheme().is_some()))
 }
 
-/// Derive the active `PqGrandpaActivation` directly from `(set_id, voters)`.
-///
-/// Client GRANDPA `set_id` can legitimately diverge from runtime `CurrentSetId` (e.g. after
-/// historical forced changes or unfinalized prior scheduled changes), and during an initial
-/// forced PQ handoff the voter base (`canon_hash`) predates `PqGrandpaFromSetId` in runtime
-/// state. Because every valid authority set is homogeneous (either all legacy Ed25519 or all
-/// tagged PQ keys), deriving signing/verification mode directly from the active authority set
-/// eliminates both runtime/client set-ID skew halts and forced-activation deadlocks.
+/// Once a set is entirely PQ, a transition must not reintroduce classical
+/// voters. During staged rotation the network must retain at least one PQ voter.
+pub(crate) fn downgrades_authorities(current: &AuthorityList, next: &AuthorityList) -> bool {
+	let current_has_pq = current.iter().any(|(id, _)| id.scheme().is_some());
+	let next_has_pq = next.iter().any(|(id, _)| id.scheme().is_some());
+	let current_all_pq = current.iter().all(|(id, _)| id.scheme().is_some());
+	let next_has_legacy = next.iter().any(|(id, _)| id.legacy_bytes().is_some());
+	current_has_pq && (!next_has_pq || (current_all_pq && next_has_legacy))
+}
+
+/// Derive the wire codec from the voting roster even when forced changes cause
+/// the local set ID to differ from the runtime's set ID.
 pub(crate) fn pq_activation_for_voters(
 	set_id: SetId,
 	voters: &VoterSet<AuthorityId>,
@@ -328,7 +321,7 @@ where
 	H: PartialEq,
 	N: Ord + Clone,
 {
-	// authority sets must be non-empty, have weights > 0, and never mix legacy and PQ keys
+	// Authority sets must be non-empty and carry positive voting weights.
 	fn invalid_authority_list(authorities: &AuthorityList) -> bool {
 		authorities_use_pq(authorities).is_err()
 	}
@@ -671,9 +664,7 @@ where
 			return Err(Error::InvalidAuthoritySet)
 		}
 		// Post-quantum authority sets must never downgrade back to legacy Ed25519.
-		if authorities_use_pq(&self.current_authorities) == Ok(true) &&
-			authorities_use_pq(&pending.next_authorities) != Ok(true)
-		{
+		if downgrades_authorities(&self.current_authorities, &pending.next_authorities) {
 			return Err(Error::InvalidAuthoritySet)
 		}
 

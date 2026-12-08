@@ -247,7 +247,7 @@ where
 			aura_scheme_at(self.client.as_ref(), parent_hash, slot).map_err(|e| e.to_string())?;
 		let public = crate::standalone::slot_author::<P>(slot, &authorities)
 			.ok_or_else(|| Error::<B>::SlotAuthorNotFound.to_string())?;
-		let scheme = P::scheme(public, from_slot, slot)
+		let scheme = P::roster_scheme(public, &authorities, from_slot, slot)
 			.ok_or_else(|| Error::<B>::BadSignature(hash).to_string())?;
 		let checked_header = check_header::<C, B, P>(
 			&self.client,

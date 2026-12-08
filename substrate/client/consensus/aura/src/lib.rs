@@ -416,7 +416,7 @@ where
 				return None
 			},
 		};
-		let Some(scheme) = P::scheme(public, from_slot, slot) else {
+		let Some(scheme) = P::roster_scheme(public, authorities, from_slot, slot) else {
 			log::warn!(
 				target: LOG_TARGET,
 				"Aura authority for slot {slot:?} is incompatible with PQ activation boundary {from_slot:?}",
@@ -449,15 +449,16 @@ where
 		body: Vec<B::Extrinsic>,
 		storage_changes: StorageChanges<B>,
 		(public, slot): Self::Claim,
-		_authorities: Self::AuxData,
+		authorities: Self::AuxData,
 	) -> Result<sc_consensus::BlockImportParams<B>, ConsensusError> {
 		let signature_digest_item = {
 			let from_slot = aura_scheme_at(self.client.as_ref(), *header.parent_hash(), slot)?;
-			let scheme = P::scheme(&public, from_slot, slot).ok_or_else(|| {
-				ConsensusError::CannotSign(format!(
+			let scheme =
+				P::roster_scheme(&public, &authorities, from_slot, slot).ok_or_else(|| {
+					ConsensusError::CannotSign(format!(
 					"Aura authority is incompatible with PQ activation boundary {from_slot:?} at slot {slot:?}"
 				))
-			})?;
+				})?;
 			let signature = seal_on_blocking_worker::<P>(
 				header_hash.as_ref().to_vec(),
 				scheme,

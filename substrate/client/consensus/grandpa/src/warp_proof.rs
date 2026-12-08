@@ -83,21 +83,8 @@ pub struct WarpSyncProof<Block: BlockT> {
 mod legacy_warp_proof_tests;
 
 fn classify_authorities(authorities: &AuthorityList) -> Result<bool, Error> {
-	if authorities.is_empty() {
-		return Err(Error::InvalidProof("Empty authority set".to_owned()));
-	}
-	let mut saw_legacy = false;
-	let mut saw_pq = false;
-	for (id, _) in authorities {
-		match id {
-			sp_consensus_grandpa::AuthorityId::Legacy(_) => saw_legacy = true,
-			sp_consensus_grandpa::AuthorityId::Pq { .. } => saw_pq = true,
-		}
-	}
-	if saw_legacy && saw_pq {
-		return Err(Error::InvalidProof("Mixed legacy and post-quantum authority set".to_owned()));
-	}
-	Ok(saw_pq)
+	crate::authorities::authorities_use_pq(authorities)
+		.map_err(|()| Error::InvalidProof("Empty or zero-weight authority set".to_owned()))
 }
 
 impl<Block: BlockT> WarpSyncProof<Block> {
@@ -368,7 +355,7 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 				hard_forks.get_hard_forked_authorities(&(hash, number))
 			{
 				let checkpoint_is_pq = classify_authorities(&list)?;
-				if pq_activated && !checkpoint_is_pq {
+				if crate::authorities::downgrades_authorities(&current_authorities, &list) {
 					return Err(Error::InvalidProof(
 						"Post-quantum authority set cannot downgrade to legacy".to_owned(),
 					));
@@ -402,7 +389,10 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 						));
 					}
 					let next_is_pq = classify_authorities(&scheduled_change.next_authorities)?;
-					if pq_activated && !next_is_pq {
+					if crate::authorities::downgrades_authorities(
+						&current_authorities,
+						&scheduled_change.next_authorities,
+					) {
 						return Err(Error::InvalidProof(
 							"Post-quantum authority set cannot downgrade to legacy".to_owned(),
 						));

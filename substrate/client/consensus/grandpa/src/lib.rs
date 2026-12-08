@@ -597,6 +597,14 @@ where
 			}
 		})?;
 
+	let mut persistent_data = persistent_data;
+	recover_missed_pq_changes(
+		&*client,
+		&select_chain,
+		&authority_set_hard_forks,
+		&mut persistent_data,
+	)?;
+
 	let (voter_commands_tx, voter_commands_rx) =
 		tracing_unbounded("mpsc_grandpa_voter_command", 100_000);
 
@@ -647,6 +655,139 @@ where
 			telemetry,
 		},
 	))
+}
+
+/// A v498 importer may have stored a handoff header without recording its tagged
+/// voters. Recover from locally executed headers before starting the voter or
+/// requesting justifications. Finalization still authenticates ordinary handoffs.
+fn recover_missed_pq_changes<Block: BlockT, C, SC>(
+	client: &C,
+	select_chain: &SC,
+	hard_forks: &[AuthoritySetHardFork<Block>],
+	persistent: &mut aux_schema::PersistentData<Block>,
+) -> ClientResult<()>
+where
+	C: AuxStore + HeaderBackend<Block> + HeaderMetadata<Block, Error = ClientError> + ProvideRuntimeApi<Block>,
+	C::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
+	SC: SelectChain<Block>,
+{
+	use authorities::{DelayKind, PendingChange};
+	use sp_runtime::traits::Header;
+	let info = client.info();
+	if info.best_number == info.finalized_number ||
+		persistent
+			.authority_set
+			.inner()
+			.current_authorities
+			.iter()
+			.any(|(id, _)| id.scheme().is_some())
+	{
+		return Ok(())
+	}
+
+	let ancestry = is_descendent_of(client, None);
+	let leaves = futures::executor::block_on(select_chain.leaves())
+		.map_err(|err| ClientError::Backend(err.to_string()))?;
+	let mut seen = HashSet::new();
+	let mut signals = Vec::new();
+	for leaf in leaves {
+		if leaf == info.finalized_hash || !ancestry(&info.finalized_hash, &leaf)? {
+			continue
+		}
+		let mut hash = leaf;
+		while hash != info.finalized_hash && seen.insert(hash) {
+			let header = client
+				.header(hash)?
+				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))?;
+			let forced = import::find_forced_change_exact::<Block>(&header);
+			let signal = match forced {
+				Some((median_last_finalized, change)) =>
+					Some((DelayKind::Best { median_last_finalized }, change)),
+				None => import::find_scheduled_change_exact::<Block>(&header)
+					.map(|change| (DelayKind::Finalized, change)),
+			};
+			if let Some((delay_kind, change)) = signal {
+				if change.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+					!hard_forks.iter().any(|fork| fork.block.0 == hash)
+				{
+					signals.push(PendingChange {
+						next_authorities: change.next_authorities,
+						delay: change.delay,
+						canon_height: *header.number(),
+						canon_hash: hash,
+						delay_kind,
+					});
+				}
+			}
+			hash = *header.parent_hash();
+		}
+	}
+	if signals.is_empty() {
+		return Ok(())
+	}
+	signals.sort_by_key(|signal| signal.canon_height);
+	let mut set = persistent.authority_set.inner().clone();
+	let mut changed = false;
+	let mut handoff = None;
+	for signal in signals {
+		if !set.pending_changes().any(|pending| pending.canon_hash == signal.canon_hash) {
+			set.add_pending_change(signal.clone(), &ancestry)
+				.map_err(|err| ClientError::Backend(err.to_string()))?;
+			changed = true;
+		}
+		if let DelayKind::Best { .. } = signal.delay_kind {
+			let height = signal.effective_number();
+			if height <= info.best_number {
+				let hash = client
+					.hash(height)?
+					.ok_or_else(|| ClientError::UnknownBlock(format!("{height:?}")))?;
+				if hash != signal.canon_hash && !ancestry(&signal.canon_hash, &hash)? {
+					continue
+				}
+				// A forced handoff has no quorum justification. Confirm the
+				// enacted roster in executed local state before resetting the voter.
+				let enacted = client.runtime_api().pq_grandpa_authorities(hash)
+					.map_err(|err| ClientError::Application(Box::new(err)))?;
+				if enacted != signal.next_authorities {
+					return Err(ClientError::Backend(format!("Forced GRANDPA handoff at {hash:?} differs from executed runtime state")))
+				}
+				if let Some((median, next)) = set
+					.apply_forced_changes(hash, height, &ancestry, true, None)
+					.map_err(|err| ClientError::Backend(err.to_string()))?
+				{
+					let canon_number = median.min(info.finalized_number);
+					let canon_hash = client
+						.hash(canon_number)?
+						.ok_or_else(|| ClientError::UnknownBlock(format!("{canon_number:?}")))?;
+					handoff = Some(NewAuthoritySet {
+						canon_hash,
+						canon_number,
+						set_id: next.set_id,
+						authorities: next.current_authorities.clone(),
+					});
+					set = next;
+					changed = true;
+				}
+			}
+		}
+	}
+	if changed {
+		aux_schema::update_authority_set::<Block, _, _>(&set, handoff.as_ref(), |values| {
+			client.insert_aux(values, None)
+		})?;
+		if let Some(handoff) = handoff {
+			persistent.set_state = environment::VoterSetState::live(
+				handoff.set_id,
+				&set,
+				(handoff.canon_hash, handoff.canon_number),
+			)
+			.into();
+		}
+		*persistent.authority_set.inner() = set;
+		persistent.authority_set.sync_pq_grandpa_activation();
+		info!(target: LOG_TARGET, "Recovered GRANDPA authority changes from unfinalized local headers");
+	}
+	Ok(())
 }
 
 fn global_communication<BE, Block: BlockT, C, N, S>(

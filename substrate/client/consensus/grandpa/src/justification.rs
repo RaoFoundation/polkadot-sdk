@@ -321,7 +321,9 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		};
 
 		let canonical = Self::decode_all(&mut &encoded[..]);
-		if sp_consensus_grandpa::slh_grandpa_enabled(set_id, pq_grandpa_from_set_id) {
+		if sp_consensus_grandpa::slh_grandpa_enabled(set_id, pq_grandpa_from_set_id) &&
+			voters.iter().all(|(id, _)| id.scheme().is_some())
+		{
 			let justification = canonical.map_err(|_| ClientError::JustificationDecode)?;
 			return verify_candidate(justification);
 		}

@@ -70,6 +70,22 @@ pub trait AuraConsensusPair: Send + Sync + Sized + 'static {
 	/// `from_slot` or a legacy key at or after `from_slot`).
 	fn scheme(public: &Self::Public, from_slot: Option<Slot>, slot: Slot) -> Option<AuraScheme>;
 
+	/// Select the scheme of the scheduled author from the parent state's roster.
+	fn roster_scheme(
+		public: &Self::Public,
+		authorities: &[Self::Public],
+		from_slot: Option<Slot>,
+		slot: Slot,
+	) -> Option<AuraScheme> {
+		if Self::legacy_equivocation_id(public).is_some() &&
+			authorities.iter().any(|id| {
+				Self::scheme(id, from_slot, slot).is_some_and(|s| matches!(s, AuraScheme::Pq(_)))
+			}) {
+			return Some(AuraScheme::Legacy)
+		}
+		Self::scheme(public, from_slot, slot)
+	}
+
 	/// Verify a seal using the selected scheme and expected authority.
 	fn verify_scheme(
 		seal: &Self::Signature,
