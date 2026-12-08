@@ -125,7 +125,6 @@ mod until_imported;
 mod voting_rule;
 pub mod warp_proof;
 
-use authorities::PqGrandpaActivation;
 pub use authorities::{AuthoritySet, AuthoritySetChanges, SharedAuthoritySet};
 pub use aux_schema::best_justification;
 pub use communication::grandpa_protocol_name::standard_name as protocol_standard_name;
@@ -333,30 +332,6 @@ where
 		+ BlockImport<Block, Error = sp_consensus::Error>
 		+ StorageProvider<Block, BE>,
 {
-}
-
-/// Read the SLH-DSA activation point at the parent state of a GRANDPA vote or import.
-///
-/// Runtimes predating the PQ API have no activation and must remain fully legacy.
-fn pq_grandpa_from_set_id<Block, Client>(
-	client: &Client,
-	parent: Block::Hash,
-) -> Result<PqGrandpaActivation, ClientError>
-where
-	Block: BlockT,
-	Client: ProvideRuntimeApi<Block>,
-	Client::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
-{
-	let api = client.runtime_api();
-	if !api
-		.has_api::<dyn PqGrandpaConsensusApi<Block>>(parent)
-		.map_err(|error| ClientError::Application(Box::new(error)))?
-	{
-		return Ok(PqGrandpaActivation::Legacy(None));
-	}
-	api.pq_grandpa_from_set_id(parent)
-		.map(PqGrandpaActivation::Legacy)
-		.map_err(|error| ClientError::Application(Box::new(error)))
 }
 
 /// Something that one can ask to do a block sync request.
@@ -703,14 +678,7 @@ where
 {
 	let is_voter = local_authority_id(voters, keystore).is_some();
 
-	let finalized_hash = client.info().finalized_hash;
-	let activation = match pq_grandpa_from_set_id::<Block, C>(&*client, finalized_hash) {
-		Ok(activation) => activation,
-		Err(error) => {
-			log::warn!(target: LOG_TARGET, "Unable to read GRANDPA PQ activation: {}", error);
-			PqGrandpaActivation::Unavailable
-		},
-	};
+	let activation = crate::authorities::pq_activation_for_voters(set_id, voters);
 
 	// verification stream
 	let (global_in, global_out) = network.global_communication(
@@ -976,7 +944,6 @@ where
 		};
 
 		let voters = persistent_data.authority_set.current_authorities();
-		let canon_hash = client.info().finalized_hash;
 		let env = Arc::new(Environment {
 			client,
 			select_chain,
@@ -993,7 +960,7 @@ where
 			offchain_tx_pool_factory,
 			_phantom: PhantomData,
 		});
-		env.refresh_pq_grandpa_activation(canon_hash);
+		env.refresh_pq_grandpa_activation();
 
 		let mut work = VoterWork {
 			// `voter` is set to a temporary value and replaced below when
@@ -1130,7 +1097,6 @@ where
 					 weights are non-zero; qed.",
 				));
 
-				self.env.refresh_pq_grandpa_activation(new.canon_hash);
 				self.env = Arc::new(Environment {
 					voters,
 					set_id: new.set_id,
@@ -1147,6 +1113,7 @@ where
 					offchain_tx_pool_factory: self.env.offchain_tx_pool_factory.clone(),
 					_phantom: PhantomData,
 				});
+				self.env.refresh_pq_grandpa_activation();
 
 				self.rebuild_voter();
 				Ok(())

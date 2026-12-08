@@ -3066,3 +3066,569 @@ async fn runtime_first_classical_digest_imports_pre_pq_and_rejects_post_pq() {
 	assert_eq!(pending_pq.len(), 1);
 	assert_eq!(pending_pq[0].next_authorities, next_pq);
 }
+
+// Scheduled PQ activation must not halt a still-active classical Ed25519 authority set
+// when client set_id is ahead of runtime CurrentSetId (e.g., Testnet client set 8 vs
+// runtime threshold 7), and persisted pre-PQ justifications must use raw v498 32-byte IDs.
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn scheduled_pq_activation_does_not_halt_legacy_set_under_runtime_client_set_id_skew() {
+	use codec::DecodeAll;
+	use sc_client_api::BlockBackend;
+	use subtensor_pq_consensus::{
+		ConsensusSchemeId, PqAuthorityId, GRANDPA_CONTEXT, PQ_CRYPTO_ID,
+	};
+
+	struct SkewKeystore {
+		ed_inner: sp_keystore::testing::MemoryKeystore,
+		pq_keys: Vec<(PqAuthorityId, ConsensusSchemeId, Vec<u8>)>,
+	}
+	impl sp_keystore::Keystore for SkewKeystore {
+		fn sign_with(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			crypto_id: sp_core::crypto::CryptoTypeId,
+			public: &[u8],
+			msg: &[u8],
+		) -> Result<Option<Vec<u8>>, sp_keystore::Error> {
+			if id == sp_application_crypto::key_types::GRANDPA && crypto_id == PQ_CRYPTO_ID {
+				for (pk, scheme, seed) in &self.pq_keys {
+					if pk.to_raw_vec() == public {
+						return Ok(scheme.sign(seed, msg, GRANDPA_CONTEXT, None));
+					}
+				}
+				return Ok(None);
+			}
+			self.ed_inner.sign_with(id, crypto_id, public, msg)
+		}
+		fn sr25519_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::sr25519::Public> {
+			self.ed_inner.sr25519_public_keys(id)
+		}
+		fn sr25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::sr25519::Public, sp_keystore::Error> {
+			self.ed_inner.sr25519_generate_new(id, seed)
+		}
+		fn sr25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::sr25519::Signature>, sp_keystore::Error> {
+			self.ed_inner.sr25519_sign(id, public, msg)
+		}
+		fn sr25519_vrf_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			data: &sp_core::sr25519::vrf::VrfSignData,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfSignature>, sp_keystore::Error> {
+			self.ed_inner.sr25519_vrf_sign(id, public, data)
+		}
+		fn sr25519_vrf_pre_output(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			input: &sp_core::sr25519::vrf::VrfInput,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfPreOutput>, sp_keystore::Error> {
+			self.ed_inner.sr25519_vrf_pre_output(id, public, input)
+		}
+		fn ed25519_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::ed25519::Public> {
+			self.ed_inner.ed25519_public_keys(id)
+		}
+		fn ed25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ed25519::Public, sp_keystore::Error> {
+			self.ed_inner.ed25519_generate_new(id, seed)
+		}
+		fn ed25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ed25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ed25519::Signature>, sp_keystore::Error> {
+			self.ed_inner.ed25519_sign(id, public, msg)
+		}
+		fn ecdsa_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::ecdsa::Public> {
+			self.ed_inner.ecdsa_public_keys(id)
+		}
+		fn ecdsa_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ecdsa::Public, sp_keystore::Error> {
+			self.ed_inner.ecdsa_generate_new(id, seed)
+		}
+		fn ecdsa_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.ed_inner.ecdsa_sign(id, public, msg)
+		}
+		fn ecdsa_sign_prehashed(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8; 32],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.ed_inner.ecdsa_sign_prehashed(id, public, msg)
+		}
+		fn insert(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			suri: &str,
+			public: &[u8],
+		) -> Result<(), ()> {
+			self.ed_inner.insert(id, suri, public)
+		}
+		fn keys(&self, id: sp_core::crypto::KeyTypeId) -> Result<Vec<Vec<u8>>, sp_keystore::Error> {
+			self.ed_inner.keys(id)
+		}
+		fn has_keys(&self, public_keys: &[(Vec<u8>, sp_core::crypto::KeyTypeId)]) -> bool {
+			public_keys.iter().all(|(pk, id)| {
+				if *id == sp_application_crypto::key_types::GRANDPA &&
+					self.pq_keys.iter().any(|(known, _, _)| known.to_raw_vec() == *pk)
+				{
+					return true;
+				}
+				self.ed_inner.has_keys(&[(pk.clone(), *id)])
+			})
+		}
+	}
+
+	let legacy_peers = [Ed25519Keyring::Alice, Ed25519Keyring::Bob];
+	let legacy_authorities = make_ids(&legacy_peers);
+	let ml_seeds = [[31u8; 32], [32u8; 32]];
+	let ml_ids: Vec<PqAuthorityId> = ml_seeds
+		.iter()
+		.map(|seed| {
+			PqAuthorityId::new(
+				ConsensusSchemeId::MlDsa44,
+				ConsensusSchemeId::MlDsa44.public_from_seed(seed).unwrap(),
+			)
+			.unwrap()
+		})
+		.collect();
+	let ml_set: AuthorityList = ml_ids.iter().cloned().map(|id| (id, 1)).collect();
+
+	// Runtime reports pq_grandpa_from_set_id = Some(7) while client authority set is STILL
+	// legacy Ed25519 at set_id = 8 (Testnet skew: client set 8 >= runtime threshold 7!).
+	let api = TestApi::new(legacy_authorities.clone()).with_pq_grandpa_from_set_id(Some(7));
+	let net = Arc::new(Mutex::new(GrandpaTestNet::new(api, 2, 0)));
+
+	let mut voters = Vec::new();
+	for idx in 0..2 {
+		let ed_inner = sp_keystore::testing::MemoryKeystore::new();
+		ed_inner
+			.ed25519_generate_new(
+				sp_application_crypto::key_types::GRANDPA,
+				Some(&legacy_peers[idx].to_seed()),
+			)
+			.unwrap();
+		let ks: KeystorePtr = Arc::new(SkewKeystore {
+			ed_inner,
+			pq_keys: vec![(ml_ids[idx].clone(), ConsensusSchemeId::MlDsa44, ml_seeds[idx].to_vec())],
+		});
+		let (net_service, link, sync, notification_service) = {
+			let mut net = net.lock();
+			let link = net.peers[idx].data.lock().take().expect("link initialized");
+			// Advance the local persisted client set_id to 8 while keeping legacy Ed25519 keys.
+			{
+				let mut set = link.shared_authority_set().inner_locked();
+				set.set_id = 8;
+				let client = net.peers[idx].client().as_client();
+				aux_schema::update_authority_set::<Block, _, _>(&set, None, |insert| {
+					client.insert_aux(insert, [])
+				})
+				.unwrap();
+			}
+			link.shared_authority_set().sync_pq_grandpa_activation();
+			(
+				net.peers[idx].network_service().clone(),
+				link,
+				net.peers[idx].sync_service().clone(),
+				net.peers[idx]
+					.take_notification_service(&grandpa_protocol_name::NAME.into())
+					.unwrap(),
+			)
+		};
+		let params = GrandpaParams {
+			config: Config {
+				gossip_duration: TEST_GOSSIP_DURATION,
+				justification_generation_period: 1,
+				keystore: Some(ks),
+				name: Some(format!("skew-peer#{idx}")),
+				local_role: Role::Authority,
+				observer_enabled: false,
+				telemetry: None,
+				protocol_name: grandpa_protocol_name::NAME.into(),
+			},
+			link,
+			network: net_service,
+			sync,
+			notification_service,
+			voting_rule: (),
+			prometheus_registry: None,
+			shared_voter_state: SharedVoterState::empty(),
+			telemetry: None,
+			offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(
+				RejectAllTxPool::default(),
+			),
+		};
+		voters.push(run_grandpa_voter(params).expect("voter starts"));
+	}
+
+	// Block 1: ordinary legacy block finalized under client set 8 while runtime threshold is 7!
+	net.lock().peer(0).push_blocks(1, false);
+	net.lock().run_until_sync().await;
+
+	{
+		let net_for_prod = net.clone();
+		let client = net.lock().peers[0].client().clone();
+		let ml_set_for_block = ml_set.clone();
+		let block_production = client
+			.finality_notification_stream()
+			.take_while(|n| future::ready(n.header.number() < &3))
+			.for_each(move |n| {
+				match n.header.number() {
+					1 => {
+						// Block 2: ScheduledChange to ML-DSA-44 (client set 8 -> set 9).
+						let ml_set = ml_set_for_block.clone();
+						net_for_prod.lock().peer(0).generate_blocks(
+							1,
+							BlockOrigin::File,
+							move |mut builder| {
+								add_scheduled_change(
+									&mut builder,
+									ScheduledChange { next_authorities: ml_set.clone(), delay: 0 },
+								);
+								builder.build().unwrap().block
+							},
+						);
+					},
+					2 => {
+						// Block 3: finalized by ML-DSA-44 set 9.
+						net_for_prod.lock().peer(0).push_blocks(1, false);
+					},
+					_ => {},
+				}
+				future::ready(())
+			});
+		tokio::spawn(block_production);
+	}
+
+	for voter in voters {
+		tokio::spawn(voter);
+	}
+
+	let mut finality_notifications = Vec::new();
+	for idx in 0..2 {
+		let client = net.lock().peers[idx].client().clone();
+		finality_notifications.push(
+			client
+				.finality_notification_stream()
+				.take_while(|n| future::ready(n.header.number() < &3))
+				.for_each(|_| future::ready(())),
+		);
+	}
+	run_until_complete(future::join_all(finality_notifications), &net).await;
+
+	for idx in 0..2 {
+		let client = net.lock().peer(idx).client().as_client();
+		assert_eq!(client.chain_info().finalized_number, 3);
+		let set: AuthoritySet<Hash, BlockNumber> =
+			aux_schema::load_authorities(&*client).expect("authority set persisted");
+		assert_eq!(set.set_id, 9);
+		assert_eq!(set.current_authorities, ml_set);
+
+		// Verify persisted block #1 justification is in exact v498 raw 32-byte legacy format (#3)
+		// (cannot decode canonically as tagged IDs, decodes via decode_legacy_from).
+		let block1_hash = client.hash(1).unwrap().unwrap();
+		let raw_just1 = client
+			.justifications(block1_hash)
+			.unwrap()
+			.and_then(|j| j.into_justification(GRANDPA_ENGINE_ID))
+			.expect("block #1 justification persisted");
+		assert!(
+			GrandpaJustification::<Block>::decode_all(&mut &raw_just1[..]).is_err(),
+			"pre-PQ block justification must use v498 raw 32-byte IDs, not tagged IDs"
+		);
+		let mut legacy_in = raw_just1.as_slice();
+		let decoded_legacy = GrandpaJustification::<Block>::decode_legacy_from(&mut legacy_in)
+			.expect("v498 raw decoder must decode pre-PQ block justification");
+		assert!(legacy_in.is_empty());
+		assert!(decoded_legacy.is_legacy());
+
+		// Verify post-PQ block #3 justification uses canonical tagged PQ format.
+		let block3_hash = client.hash(3).unwrap().unwrap();
+		let raw_just3 = client
+			.justifications(block3_hash)
+			.unwrap()
+			.and_then(|j| j.into_justification(GRANDPA_ENGINE_ID))
+			.expect("block #3 justification persisted");
+		let decoded_pq = GrandpaJustification::<Block>::decode_all(&mut &raw_just3[..])
+			.expect("post-PQ block justification must use canonical tagged format");
+		assert!(!decoded_pq.is_legacy());
+	}
+}
+
+// Initial forced PQ activation must not deadlock when canon_hash predates runtime
+// PqGrandpaFromSetId or when an unfinalized prior ScheduledChange causes client set_id
+// to advance once (0 -> 1) while runtime CurrentSetId advances twice (0 -> 1 -> 2).
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn initial_forced_pq_activation_advances_finality_past_pre_activation_canon_and_unfinalized_change() {
+	use subtensor_pq_consensus::{
+		ConsensusSchemeId, PqAuthorityId, GRANDPA_CONTEXT, PQ_CRYPTO_ID,
+	};
+
+	struct ForcedKeystore {
+		ed_inner: sp_keystore::testing::MemoryKeystore,
+		pq_keys: Vec<(PqAuthorityId, ConsensusSchemeId, Vec<u8>)>,
+	}
+	impl sp_keystore::Keystore for ForcedKeystore {
+		fn sign_with(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			crypto_id: sp_core::crypto::CryptoTypeId,
+			public: &[u8],
+			msg: &[u8],
+		) -> Result<Option<Vec<u8>>, sp_keystore::Error> {
+			if id == sp_application_crypto::key_types::GRANDPA && crypto_id == PQ_CRYPTO_ID {
+				for (pk, scheme, seed) in &self.pq_keys {
+					if pk.to_raw_vec() == public {
+						return Ok(scheme.sign(seed, msg, GRANDPA_CONTEXT, None));
+					}
+				}
+				return Ok(None);
+			}
+			self.ed_inner.sign_with(id, crypto_id, public, msg)
+		}
+		fn sr25519_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::sr25519::Public> {
+			self.ed_inner.sr25519_public_keys(id)
+		}
+		fn sr25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::sr25519::Public, sp_keystore::Error> {
+			self.ed_inner.sr25519_generate_new(id, seed)
+		}
+		fn sr25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::sr25519::Signature>, sp_keystore::Error> {
+			self.ed_inner.sr25519_sign(id, public, msg)
+		}
+		fn sr25519_vrf_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			data: &sp_core::sr25519::vrf::VrfSignData,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfSignature>, sp_keystore::Error> {
+			self.ed_inner.sr25519_vrf_sign(id, public, data)
+		}
+		fn sr25519_vrf_pre_output(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::sr25519::Public,
+			input: &sp_core::sr25519::vrf::VrfInput,
+		) -> Result<Option<sp_core::sr25519::vrf::VrfPreOutput>, sp_keystore::Error> {
+			self.ed_inner.sr25519_vrf_pre_output(id, public, input)
+		}
+		fn ed25519_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::ed25519::Public> {
+			self.ed_inner.ed25519_public_keys(id)
+		}
+		fn ed25519_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ed25519::Public, sp_keystore::Error> {
+			self.ed_inner.ed25519_generate_new(id, seed)
+		}
+		fn ed25519_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ed25519::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ed25519::Signature>, sp_keystore::Error> {
+			self.ed_inner.ed25519_sign(id, public, msg)
+		}
+		fn ecdsa_public_keys(&self, id: sp_core::crypto::KeyTypeId) -> Vec<sp_core::ecdsa::Public> {
+			self.ed_inner.ecdsa_public_keys(id)
+		}
+		fn ecdsa_generate_new(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			seed: Option<&str>,
+		) -> Result<sp_core::ecdsa::Public, sp_keystore::Error> {
+			self.ed_inner.ecdsa_generate_new(id, seed)
+		}
+		fn ecdsa_sign(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.ed_inner.ecdsa_sign(id, public, msg)
+		}
+		fn ecdsa_sign_prehashed(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			public: &sp_core::ecdsa::Public,
+			msg: &[u8; 32],
+		) -> Result<Option<sp_core::ecdsa::Signature>, sp_keystore::Error> {
+			self.ed_inner.ecdsa_sign_prehashed(id, public, msg)
+		}
+		fn insert(
+			&self,
+			id: sp_core::crypto::KeyTypeId,
+			suri: &str,
+			public: &[u8],
+		) -> Result<(), ()> {
+			self.ed_inner.insert(id, suri, public)
+		}
+		fn keys(&self, id: sp_core::crypto::KeyTypeId) -> Result<Vec<Vec<u8>>, sp_keystore::Error> {
+			self.ed_inner.keys(id)
+		}
+		fn has_keys(&self, public_keys: &[(Vec<u8>, sp_core::crypto::KeyTypeId)]) -> bool {
+			public_keys.iter().all(|(pk, id)| {
+				if *id == sp_application_crypto::key_types::GRANDPA &&
+					self.pq_keys.iter().any(|(known, _, _)| known.to_raw_vec() == *pk)
+				{
+					return true;
+				}
+				self.ed_inner.has_keys(&[(pk.clone(), *id)])
+			})
+		}
+	}
+
+	// Genesis authorities (offline / unable to finalize); runtime reports pq_grandpa_from_set_id = None
+	// at finalized block #0 so any voter reading activation from canon_hash #0 would deadlock.
+	let offline_legacy = make_ids(&[Ed25519Keyring::Charlie, Ed25519Keyring::Dave]);
+	let stale_scheduled = make_ids(&[Ed25519Keyring::Eve, Ed25519Keyring::Ferdie]);
+	let ml_seeds = [[41u8; 32], [42u8; 32]];
+	let ml_ids: Vec<PqAuthorityId> = ml_seeds
+		.iter()
+		.map(|seed| {
+			PqAuthorityId::new(
+				ConsensusSchemeId::MlDsa44,
+				ConsensusSchemeId::MlDsa44.public_from_seed(seed).unwrap(),
+			)
+			.unwrap()
+		})
+		.collect();
+	let ml_set: AuthorityList = ml_ids.iter().cloned().map(|id| (id, 1)).collect();
+
+	let api = TestApi::new(offline_legacy).with_pq_grandpa_from_set_id(None);
+	let net = Arc::new(Mutex::new(GrandpaTestNet::new(api, 2, 0)));
+
+	// Block #1: prior unfinalized ScheduledChange (simulates runtime advancing CurrentSetId 0 -> 1
+	// while finality stays stalled at #0).
+	{
+		let stale = stale_scheduled.clone();
+		net.lock().peer(0).generate_blocks(1, BlockOrigin::File, move |mut builder| {
+			add_scheduled_change(
+				&mut builder,
+				ScheduledChange { next_authorities: stale.clone(), delay: 0 },
+			);
+			builder.build().unwrap().block
+		});
+	}
+	// Block #2: ForcedChange(median_last_finalized = 0, delay = 1, next_authorities = ml_set).
+	{
+		let ml_set_for_block = ml_set.clone();
+		net.lock().peer(0).generate_blocks(1, BlockOrigin::File, move |mut builder| {
+			add_forced_change(
+				&mut builder,
+				0,
+				ScheduledChange { next_authorities: ml_set_for_block.clone(), delay: 1 },
+			);
+			builder.build().unwrap().block
+		});
+	}
+	// Block #3: enacts the forced change! Client advances set_id 0 -> 1 with ml_set anchored
+	// at canon_number = 0 (where pq_grandpa_from_set_id == None!).
+	net.lock().peer(0).push_blocks(1, false);
+	// Block #4: post-recovery block to be finalized by ml_set.
+	net.lock().peer(0).push_blocks(1, false);
+	net.lock().run_until_sync().await;
+
+	let mut voters = Vec::new();
+	for idx in 0..2 {
+		let ed_inner = sp_keystore::testing::MemoryKeystore::new();
+		let ks: KeystorePtr = Arc::new(ForcedKeystore {
+			ed_inner,
+			pq_keys: vec![(ml_ids[idx].clone(), ConsensusSchemeId::MlDsa44, ml_seeds[idx].to_vec())],
+		});
+		let (net_service, link, sync, notification_service) = {
+			let mut net = net.lock();
+			let link = net.peers[idx].data.lock().take().expect("link initialized");
+			(
+				net.peers[idx].network_service().clone(),
+				link,
+				net.peers[idx].sync_service().clone(),
+				net.peers[idx]
+					.take_notification_service(&grandpa_protocol_name::NAME.into())
+					.unwrap(),
+			)
+		};
+		let params = GrandpaParams {
+			config: Config {
+				gossip_duration: TEST_GOSSIP_DURATION,
+				justification_generation_period: 1,
+				keystore: Some(ks),
+				name: Some(format!("forced-peer#{idx}")),
+				local_role: Role::Authority,
+				observer_enabled: false,
+				telemetry: None,
+				protocol_name: grandpa_protocol_name::NAME.into(),
+			},
+			link,
+			network: net_service,
+			sync,
+			notification_service,
+			voting_rule: (),
+			prometheus_registry: None,
+			shared_voter_state: SharedVoterState::empty(),
+			telemetry: None,
+			offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(
+				RejectAllTxPool::default(),
+			),
+		};
+		voters.push(run_grandpa_voter(params).expect("voter starts"));
+	}
+
+	for voter in voters {
+		tokio::spawn(voter);
+	}
+
+	let mut finality_notifications = Vec::new();
+	for idx in 0..2 {
+		let client = net.lock().peers[idx].client().clone();
+		finality_notifications.push(
+			client
+				.finality_notification_stream()
+				.take_while(|n| future::ready(n.header.number() < &4))
+				.for_each(|_| future::ready(())),
+		);
+	}
+	run_until_complete(future::join_all(finality_notifications), &net).await;
+
+	for idx in 0..2 {
+		let client = net.lock().peer(idx).client().as_client();
+		assert_eq!(client.chain_info().finalized_number, 4);
+		let set: AuthoritySet<Hash, BlockNumber> =
+			aux_schema::load_authorities(&*client).expect("authority set persisted");
+		assert_eq!(set.set_id, 1);
+		assert_eq!(set.current_authorities, ml_set);
+	}
+}

@@ -50,6 +50,47 @@ impl PqGrandpaActivation {
 	}
 }
 
+/// Classify a GRANDPA authority list as PQ (`Ok(true)`) or legacy Ed25519 (`Ok(false)`),
+/// rejecting empty, zero-weight, or mixed legacy/PQ sets.
+pub(crate) fn authorities_use_pq(authorities: &[(AuthorityId, u64)]) -> Result<bool, ()> {
+	if authorities.is_empty() || authorities.iter().any(|(_, w)| *w == 0) {
+		return Err(());
+	}
+	let mut saw_legacy = false;
+	let mut saw_pq = false;
+	for (id, _) in authorities {
+		match id {
+			AuthorityId::Legacy(_) => saw_legacy = true,
+			AuthorityId::Pq { .. } => saw_pq = true,
+		}
+	}
+	if saw_legacy && saw_pq {
+		return Err(());
+	}
+	Ok(saw_pq)
+}
+
+/// Derive the active `PqGrandpaActivation` directly from `(set_id, voters)`.
+///
+/// Client GRANDPA `set_id` can legitimately diverge from runtime `CurrentSetId` (e.g. after
+/// historical forced changes or unfinalized prior scheduled changes), and during an initial
+/// forced PQ handoff the voter base (`canon_hash`) predates `PqGrandpaFromSetId` in runtime
+/// state. Because every valid authority set is homogeneous (either all legacy Ed25519 or all
+/// tagged PQ keys), deriving signing/verification mode directly from the active authority set
+/// eliminates both runtime/client set-ID skew halts and forced-activation deadlocks.
+pub(crate) fn pq_activation_for_voters(
+	set_id: SetId,
+	voters: &VoterSet<AuthorityId>,
+) -> PqGrandpaActivation {
+	let list: Vec<(AuthorityId, u64)> =
+		voters.iter().map(|(id, info)| (id.clone(), info.weight().get())).collect();
+	match authorities_use_pq(&list) {
+		Ok(true) => PqGrandpaActivation::Legacy(Some(set_id)),
+		Ok(false) => PqGrandpaActivation::Legacy(None),
+		Err(()) => PqGrandpaActivation::Unavailable,
+	}
+}
+
 /// Error type returned on operations on the `AuthoritySet`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error<N, E> {
@@ -152,8 +193,32 @@ impl<H, N> SharedAuthoritySet<H, N> {
 		*self.pq_grandpa_from_set_id.shared_data() = activation;
 	}
 
+	#[cfg(test)]
 	pub(crate) fn pq_grandpa_from_set_id(&self) -> PqGrandpaActivation {
 		*self.pq_grandpa_from_set_id.shared_data()
+	}
+
+	pub(crate) fn sync_pq_grandpa_activation_from(&self, set: &AuthoritySet<H, N>) {
+		self.set_pq_grandpa_from_set_id(set.effective_pq_activation());
+	}
+
+	pub(crate) fn sync_pq_grandpa_activation(&self) {
+		let activation = self.inner().effective_pq_activation();
+		self.set_pq_grandpa_from_set_id(activation);
+	}
+
+	/// Atomically snapshot the current `(set_id, voters, activation)` tuple under a single lock.
+	pub(crate) fn current_set_and_activation(
+		&self,
+	) -> (SetId, VoterSet<AuthorityId>, PqGrandpaActivation) {
+		let inner = self.inner();
+		let voters = VoterSet::new(inner.current_authorities.iter().cloned()).expect(
+			"current_authorities is non-empty and weights are non-zero; \
+			 constructor and all mutating operations on `AuthoritySet` ensure this; \
+			 qed.",
+		);
+		let activation = inner.effective_pq_activation();
+		(inner.set_id, voters, activation)
 	}
 }
 
@@ -195,10 +260,11 @@ where
 
 impl<H, N> From<AuthoritySet<H, N>> for SharedAuthoritySet<H, N> {
 	fn from(set: AuthoritySet<H, N>) -> Self {
+		let activation = set.effective_pq_activation();
 		SharedAuthoritySet {
 			inner: SharedData::new(set),
 			warp_sync_authority_set: SharedData::new(None),
-			pq_grandpa_from_set_id: SharedData::new(PqGrandpaActivation::Legacy(None)),
+			pq_grandpa_from_set_id: SharedData::new(activation),
 		}
 	}
 }
@@ -239,14 +305,26 @@ pub struct AuthoritySet<H, N> {
 	pub(crate) authority_set_changes: AuthoritySetChanges<N>,
 }
 
+impl<H, N> AuthoritySet<H, N> {
+	/// Derive the effective client-side `PqGrandpaActivation` from the active authority set,
+	/// independent of runtime `CurrentSetId` skew or pre-activation `canon_hash` state.
+	pub(crate) fn effective_pq_activation(&self) -> PqGrandpaActivation {
+		match authorities_use_pq(&self.current_authorities) {
+			Ok(true) => PqGrandpaActivation::Legacy(Some(self.set_id)),
+			Ok(false) => PqGrandpaActivation::Legacy(None),
+			Err(()) => PqGrandpaActivation::Unavailable,
+		}
+	}
+}
+
 impl<H, N> AuthoritySet<H, N>
 where
 	H: PartialEq,
 	N: Ord + Clone,
 {
-	// authority sets must be non-empty and all weights must be greater than 0
+	// authority sets must be non-empty, have weights > 0, and never mix legacy and PQ keys
 	fn invalid_authority_list(authorities: &AuthorityList) -> bool {
-		authorities.is_empty() || authorities.iter().any(|(_, w)| *w == 0)
+		authorities_use_pq(authorities).is_err()
 	}
 
 	/// Get a genesis set with given authorities.
@@ -584,6 +662,12 @@ where
 		E: std::error::Error,
 	{
 		if Self::invalid_authority_list(&pending.next_authorities) {
+			return Err(Error::InvalidAuthoritySet)
+		}
+		// Post-quantum authority sets must never downgrade back to legacy Ed25519.
+		if authorities_use_pq(&self.current_authorities) == Ok(true) &&
+			authorities_use_pq(&pending.next_authorities) != Ok(true)
+		{
 			return Err(Error::InvalidAuthoritySet)
 		}
 

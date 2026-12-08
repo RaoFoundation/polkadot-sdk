@@ -101,6 +101,22 @@ fn classify_authorities(authorities: &AuthorityList) -> Result<bool, Error> {
 }
 
 impl<Block: BlockT> WarpSyncProof<Block> {
+	/// Encode for network transfer, preserving v498 raw 32-byte legacy IDs and 64-byte
+	/// signatures whenever every fragment in the proof is all-legacy.
+	pub(crate) fn encode_with_legacy(&self) -> Vec<u8> {
+		if !self.proofs.iter().all(|fragment| fragment.justification.is_legacy()) {
+			return self.encode();
+		}
+		let mut out = Vec::new();
+		codec::Compact(self.proofs.len() as u32).encode_to(&mut out);
+		for fragment in &self.proofs {
+			fragment.header.encode_to(&mut out);
+			out.extend_from_slice(&fragment.justification.encode_with_legacy());
+		}
+		self.is_finished.encode_to(&mut out);
+		out
+	}
+
 	fn decode_with_legacy(bytes: &[u8]) -> Result<Self, codec::Error> {
 		if let Ok(proof) = Self::decode_all(&mut &bytes[..]) {
 			return Ok(proof);
@@ -492,7 +508,7 @@ where
 			&self.hard_forks,
 		)
 		.map_err(Box::new)?;
-		Ok(EncodedProof(proof.encode()))
+		Ok(EncodedProof(proof.encode_with_legacy()))
 	}
 
 	fn verify(

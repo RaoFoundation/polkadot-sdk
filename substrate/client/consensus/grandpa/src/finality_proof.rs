@@ -191,7 +191,7 @@ where
 	let (justification, just_block) = match authority_set_changes.get_set_id(block) {
 		AuthoritySetChangeId::Latest => {
 			if let Some(justification) = best_justification(backend)?
-				.map(|j: GrandpaJustification<Block>| (j.encode(), j.target().0))
+				.map(|j: GrandpaJustification<Block>| (j.encode_with_legacy(), j.target().0))
 			{
 				justification
 			} else {
@@ -585,7 +585,7 @@ mod tests {
 			proof_of_6,
 			FinalityProof {
 				block: block8.hash(),
-				justification: grandpa_just8.encode(),
+				justification: grandpa_just8.encode_with_legacy(),
 				unknown_headers: vec![block7.header().clone(), block8.header().clone()],
 			}
 		);

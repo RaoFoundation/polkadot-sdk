@@ -50,7 +50,7 @@ use sp_consensus_grandpa::{
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero};
 
 use crate::{
-	authorities::{AuthoritySet, PqGrandpaActivation, SharedAuthoritySet},
+	authorities::{AuthoritySet, SharedAuthoritySet},
 	communication::{Network as NetworkT, Syncing as SyncingT},
 	justification::GrandpaJustification,
 	local_authority_id,
@@ -966,23 +966,18 @@ where
 	Block: BlockT,
 	BE: BackendT<Block>,
 	C: ClientForGrandpa<Block, BE>,
-	C::Api: ApiExt<Block> + sp_consensus_grandpa::PqGrandpaConsensusApi<Block>,
 	N: NetworkT<Block>,
 	S: SyncingT<Block>,
 {
-	/// Refresh activation from the state in which the current set is installed.
+	/// Refresh activation from the currently active `(set_id, voters)` set.
 	///
-	/// `canon_hash` is the set-change enactment block. Reading its parent would
-	/// miss the activation recorded before enactment and silently sign with legacy
-	/// keys even though the voter has switched to tagged PQ authority IDs.
-	pub(crate) fn refresh_pq_grandpa_activation(&self, canon_hash: Block::Hash) {
-		match crate::pq_grandpa_from_set_id::<Block, C>(&*self.client, canon_hash) {
-			Ok(activation) => self.authority_set.set_pq_grandpa_from_set_id(activation),
-			Err(error) => {
-				warn!(target: LOG_TARGET, "Unable to read GRANDPA PQ activation: {}", error);
-				self.authority_set.set_pq_grandpa_from_set_id(PqGrandpaActivation::Unavailable);
-			},
-		}
+	/// Deriving the PQ signing/verification mode directly from the active authority set
+	/// avoids both runtime-vs-client `set_id` skew (e.g. after historical forced changes)
+	/// and forced-activation deadlocks where `canon_hash` predates `PqGrandpaFromSetId`.
+	pub(crate) fn refresh_pq_grandpa_activation(&self) {
+		self.authority_set.set_pq_grandpa_from_set_id(
+			crate::authorities::pq_activation_for_voters(self.set_id, &self.voters),
+		);
 	}
 }
 
@@ -1273,12 +1268,13 @@ where
 		let precommit_timer = Delay::new(self.config.gossip_duration * 4);
 
 		let local_id = local_authority_id(&self.voters, self.config.keystore.as_ref());
+		let activation = crate::authorities::pq_activation_for_voters(self.set_id, &self.voters);
 		debug!(
 			target: LOG_TARGET,
 			"GRANDPA round {} local voter available {}, activation {:?}",
 			round,
 			local_id.is_some(),
-			self.authority_set.pq_grandpa_from_set_id(),
+			activation,
 		);
 
 		let has_voted = self.voter_set_state.vote_for_replay(round, local_id.as_ref());
@@ -1307,7 +1303,7 @@ where
 			crate::communication::SetId(self.set_id),
 			self.voters.clone(),
 			has_voted,
-			self.authority_set.pq_grandpa_from_set_id(),
+			activation,
 		);
 
 		// schedule incoming messages from the network to be held until
@@ -1934,7 +1930,7 @@ where
 	// NOTE: lock must be held through writing to DB to avoid race. this lock
 	//       also implicitly synchronizes the check for last finalized number
 	//       below.
-	let mut authority_set = authority_set.inner();
+	let mut authority_set_guard = authority_set.inner();
 
 	let status = client.info();
 
@@ -1952,10 +1948,10 @@ where
 	}
 
 	// FIXME #1483: clone only when changed
-	let old_authority_set = authority_set.clone();
+	let old_authority_set = authority_set_guard.clone();
 
 	let update_res: Result<_, Error> = client.lock_import_and_run(|import_op| {
-		let status = authority_set
+		let status = authority_set_guard
 			.apply_standard_changes(
 				hash,
 				number,
@@ -2007,7 +2003,7 @@ where
 		notify_justification(justification_sender, || Ok(justification.clone()));
 
 		let persisted_justification = if justification_required {
-			Some((GRANDPA_ENGINE_ID, justification.encode()))
+			Some((GRANDPA_ENGINE_ID, justification.encode_with_legacy()))
 		} else {
 			None
 		};
@@ -2041,7 +2037,7 @@ where
 
 		let new_authorities = if let Some((canon_hash, canon_number)) = status.new_set_block {
 			// the authority set has changed.
-			let (new_id, set_ref) = authority_set.current();
+			let (new_id, set_ref) = authority_set_guard.current();
 
 			if set_ref.len() > 16 {
 				grandpa_log!(
@@ -2077,7 +2073,7 @@ where
 
 		if status.changed {
 			let write_result = crate::aux_schema::update_authority_set::<Block, _, _>(
-				&authority_set,
+				&authority_set_guard,
 				new_authorities.as_ref(),
 				|insert| apply_aux(import_op, insert, &[]),
 			);
@@ -2097,10 +2093,13 @@ where
 	});
 
 	match update_res {
-		Ok(Some(command)) => Err(CommandOrError::VoterCommand(command)),
+		Ok(Some(command)) => {
+			authority_set.sync_pq_grandpa_activation_from(&authority_set_guard);
+			Err(CommandOrError::VoterCommand(command))
+		},
 		Ok(None) => Ok(()),
 		Err(e) => {
-			*authority_set = old_authority_set;
+			*authority_set_guard = old_authority_set;
 
 			Err(CommandOrError::Error(e))
 		},

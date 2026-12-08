@@ -89,3 +89,85 @@ fn legacy_outer_warp_proof_rejects_trailing_bytes() {
 	bytes.push(0);
 	assert!(WarpSyncProof::<Block>::decode_with_legacy(&bytes).is_err());
 }
+
+// All-legacy warp sync proofs must encode with raw 32-byte voter IDs so v498 peers
+// syncing from upgraded nodes can verify pre-PQ handoffs, while PQ proofs stay canonical.
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[test]
+fn warp_proof_encode_with_legacy_matches_v498_wire_format_for_classical_sets() {
+	let hash = H256::random();
+	let header = substrate_test_runtime_client::runtime::Header::new(
+		42,
+		H256::random(),
+		H256::random(),
+		hash,
+		Default::default(),
+	);
+	let legacy_justification = sp_consensus_grandpa::GrandpaJustification {
+		round: 7,
+		commit: finality_grandpa::Commit {
+			target_hash: hash,
+			target_number: 42,
+			precommits: vec![finality_grandpa::SignedPrecommit {
+				precommit: finality_grandpa::Precommit::new(hash, 42),
+				signature: Signature::from_raw([9; 64]).into(),
+				id: crate::AuthorityId::Legacy([0x82; 32]),
+			}],
+		},
+		votes_ancestries: Vec::new(),
+	};
+	let proof = WarpSyncProof::<Block> {
+		proofs: vec![WarpSyncFragment {
+			header: header.clone(),
+			justification: legacy_justification.into(),
+		}],
+		is_finished: true,
+	};
+	let wire = proof.encode_with_legacy();
+	// Exact v498 wire layout: Compact(1) || header || raw 32-byte-ID justification || true.
+	let mut expected_v498 = codec::Compact(1u32).encode();
+	expected_v498.extend(header.encode());
+	expected_v498.extend(legacy_justification_bytes(hash));
+	expected_v498.push(1);
+	assert_eq!(wire, expected_v498);
+	// Upgraded nodes must decode the v498-encoded proof cleanly too.
+	let decoded = WarpSyncProof::<Block>::decode_with_legacy(&wire).unwrap();
+	assert_eq!(decoded.proofs.len(), 1);
+	assert_eq!(
+		decoded.proofs[0].justification.justification.commit.precommits[0].id,
+		crate::AuthorityId::Legacy([0x82; 32]),
+	);
+
+	// Any PQ fragment switches the warp proof to canonical tagged encoding.
+	let ml_pk = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44
+		.public_from_seed(&[7u8; 32])
+		.unwrap();
+	let ml_id = crate::AuthorityId::new(subtensor_pq_consensus::ConsensusSchemeId::MlDsa44, ml_pk)
+		.unwrap();
+	let pq_proof = WarpSyncProof::<Block> {
+		proofs: vec![WarpSyncFragment {
+			header,
+			justification: sp_consensus_grandpa::GrandpaJustification {
+				round: 8,
+				commit: finality_grandpa::Commit {
+					target_hash: hash,
+					target_number: 42,
+					precommits: vec![finality_grandpa::SignedPrecommit {
+						precommit: finality_grandpa::Precommit::new(hash, 42),
+						signature: sp_consensus_grandpa::AuthoritySignature::Ml(
+							subtensor_pq_consensus::PqAuthoritySignature {
+								scheme: subtensor_pq_consensus::ConsensusSchemeId::MlDsa44,
+								signature: vec![0x11; 2420],
+							},
+						),
+						id: ml_id,
+					}],
+				},
+				votes_ancestries: Vec::new(),
+			}
+			.into(),
+		}],
+		is_finished: true,
+	};
+	assert_eq!(pq_proof.encode_with_legacy(), pq_proof.encode());
+}

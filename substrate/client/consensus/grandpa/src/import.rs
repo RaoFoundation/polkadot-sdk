@@ -766,6 +766,7 @@ where
 					},
 				};
 				*self.authority_set.inner_locked() = authority_set;
+				self.authority_set.sync_pq_grandpa_activation();
 				self.authority_set.clear_warp_sync_authority_set();
 				let _ = self
 					.send_voter_commands
@@ -896,6 +897,7 @@ where
 
 		match applied_changes {
 			AppliedChanges::Forced(new) => {
+				self.authority_set.sync_pq_grandpa_activation();
 				// NOTE: when we do a force change we are "discrediting" the old set so we
 				// ignore any justifications from them. this block may contain a justification
 				// which should be checked and imported below against the new authority
@@ -1070,24 +1072,19 @@ where
 			return Ok(())
 		}
 
-		let header = self
-			.inner
-			.header(hash)
-			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
-			.ok_or_else(|| {
-				ConsensusError::ClientImport("Missing header for GRANDPA justification".into())
-			})?;
-		let activation = crate::pq_grandpa_from_set_id::<Block, Client>(
-			&*self.inner,
-			if number.is_zero() { hash } else { *header.parent_hash() },
-		)
-		.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+		let (set_id, voters, activation) = self.authority_set.current_set_and_activation();
+		if !activation.is_available() {
+			return Err(ConsensusError::ClientImport(
+				"Cannot verify GRANDPA justification for invalid mixed or empty authority set"
+					.into(),
+			));
+		}
 
 		let justification = GrandpaJustification::decode_and_verify_finalizes_with_activation(
 			&justification.1,
 			(hash, number),
-			self.authority_set.set_id(),
-			&self.authority_set.current_authorities(),
+			set_id,
+			&voters,
 			activation.value(),
 		);
 
@@ -1096,7 +1093,6 @@ where
 			Ok(justification) => justification,
 		};
 
-		let prev_finalized = self.inner.info().finalized_number;
 		let result = environment::finalize_block(
 			self.inner.clone(),
 			&self.authority_set,
@@ -1108,17 +1104,6 @@ where
 			Some(&self.justification_sender),
 			self.telemetry.clone(),
 		);
-
-		if result.is_ok() && number > prev_finalized {
-			if let Ok(updated) = crate::pq_grandpa_from_set_id::<Block, Client>(&*self.inner, hash)
-			{
-				let current = self.authority_set.pq_grandpa_from_set_id();
-				// Never regress live PQ activation from a verified Some(_) back to None.
-				if current.value().is_none() || updated.value().is_some() {
-					self.authority_set.set_pq_grandpa_from_set_id(updated);
-				}
-			}
-		}
 
 		match result {
 			Err(CommandOrError::VoterCommand(command)) => {

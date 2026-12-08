@@ -108,9 +108,22 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 		Ok(justification)
 	}
 
-	/// Encode for aux DB persistence, preserving raw 32-byte legacy IDs and 64-byte
-	/// legacy signatures while pre-PQ so older binaries can still read the database.
-	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+	/// Return true when every signed precommit uses a raw 32-byte legacy authority ID
+	/// and a 64-byte legacy Ed25519 signature.
+	pub(crate) fn is_legacy(&self) -> bool {
+		self.justification.commit.precommits.iter().all(|signed| {
+			signed.id.legacy_bytes().is_some() &&
+				matches!(
+					&signed.signature,
+					sp_consensus_grandpa::AuthoritySignature::Legacy(sig)
+						if AsRef::<[u8]>::as_ref(sig).len() == 64
+				)
+		})
+	}
+
+	/// Encode for wire and DB persistence, preserving raw 32-byte legacy IDs and 64-byte
+	/// legacy signatures while pre-PQ so v498 peers and older binaries decode identically.
+	pub(crate) fn encode_with_legacy(&self) -> Vec<u8> {
 		#[derive(Encode)]
 		struct LegacySignedPrecommit<'a, Header: HeaderT> {
 			precommit: &'a crate::Precommit<Header>,
@@ -157,6 +170,12 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 			votes_ancestries: &self.justification.votes_ancestries,
 		}
 		.encode()
+	}
+
+	/// Encode for aux DB persistence, preserving raw 32-byte legacy IDs and 64-byte
+	/// legacy signatures while pre-PQ so older binaries can still read the database.
+	pub(crate) fn encode_for_aux(&self) -> Vec<u8> {
+		self.encode_with_legacy()
 	}
 }
 
@@ -277,20 +296,48 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 	where
 		NumberFor<Block>: finality_grandpa::BlockNumberOps,
 	{
-		let justification = GrandpaJustification::<Block>::decode_with_legacy(encoded)
-			.map_err(|_| ClientError::JustificationDecode)?;
-		if (
-			justification.justification.commit.target_hash,
-			justification.justification.commit.target_number,
-		) != finalized_target
-		{
-			Err(ClientError::BadJustification(
-				"invalid commit target in grandpa justification".to_string(),
-			))
-		} else {
+		let verify_candidate = |justification: Self| -> Result<Self, ClientError> {
+			if (
+				justification.justification.commit.target_hash,
+				justification.justification.commit.target_number,
+			) != finalized_target
+			{
+				return Err(ClientError::BadJustification(
+					"invalid commit target in grandpa justification".to_string(),
+				));
+			}
 			justification
 				.verify_with_voter_set_and_activation(set_id, voters, pq_grandpa_from_set_id)
 				.map(|_| justification)
+		};
+
+		let decode_legacy_exact = || -> Result<Self, codec::Error> {
+			let mut input = encoded;
+			let justification = Self::decode_legacy_from(&mut input)?;
+			if !input.is_empty() {
+				return Err("trailing bytes after legacy GRANDPA justification".into());
+			}
+			Ok(justification)
+		};
+
+		let canonical = Self::decode_all(&mut &encoded[..]);
+		if sp_consensus_grandpa::slh_grandpa_enabled(set_id, pq_grandpa_from_set_id) {
+			let justification = canonical.map_err(|_| ClientError::JustificationDecode)?;
+			return verify_candidate(justification);
+		}
+
+		match canonical {
+			Ok(justification) => match verify_candidate(justification) {
+				Ok(valid) => Ok(valid),
+				Err(err) => match decode_legacy_exact() {
+					Ok(legacy) => verify_candidate(legacy).or(Err(err)),
+					Err(_) => Err(err),
+				},
+			},
+			Err(_) => {
+				let legacy = decode_legacy_exact().map_err(|_| ClientError::JustificationDecode)?;
+				verify_candidate(legacy)
+			},
 		}
 	}
 
