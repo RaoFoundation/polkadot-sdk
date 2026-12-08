@@ -234,7 +234,20 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 				.ok_or(Error::MissingData)?;
 			(Some(header), changes)
 		} else {
-			let changes = set_changes.iter_from(begin_number).ok_or(Error::MissingData)?.collect();
+			let changes = match set_changes.iter_from(begin_number) {
+				Some(changes) => changes.collect(),
+				None if begin_number.is_zero() => {
+					// A corrected genesis set can have complete history starting at a nonzero ID.
+					let initial = hard_forks.get_new_initial_set_id().ok_or(Error::MissingData)?;
+					if set_changes.first_set_id() != Some(initial) {
+						return Err(Error::MissingData)
+					}
+					set_changes
+						.contiguous_changes_after(initial, begin_number)
+						.ok_or(Error::MissingData)?
+				},
+				None => return Err(Error::MissingData),
+			};
 			(None, changes)
 		};
 
@@ -337,7 +350,13 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 	where
 		NumberFor<Block>: BlockNumberOps,
 	{
-		let mut current_set_id = set_id;
+		// The sync protocol starts at zero and resumes subsequent proof messages at the
+		// verified set ID returned by the previous message.
+		let mut current_set_id = if set_id == 0 {
+			hard_forks.get_new_initial_set_id().unwrap_or(set_id)
+		} else {
+			set_id
+		};
 		let mut current_authorities = authorities;
 		let mut pq_activated = classify_authorities(&current_authorities)?;
 
@@ -358,9 +377,6 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 				current_set_id = set_id;
 				current_authorities = list.clone();
 				true
-			} else if let Some(initial_set_id) = hard_forks.get_new_initial_set_id() {
-				current_set_id += initial_set_id;
-				false
 			} else {
 				false
 			};
@@ -640,6 +656,10 @@ mod tests {
 	}
 
 	fn test_chain() -> TestChain {
+		test_chain_with_initial_set_id(0)
+	}
+
+	fn test_chain_with_initial_set_id(initial_set_id: SetId) -> TestChain {
 		let mut rng = rand::rngs::StdRng::from_seed([0; 32]);
 		let builder = TestClientBuilder::new();
 		let backend = builder.backend();
@@ -649,7 +669,7 @@ mod tests {
 		let genesis_authorities = vec![(Ed25519Keyring::Alice.public().into(), 1)];
 
 		let mut current_authorities = vec![Ed25519Keyring::Alice];
-		let mut current_set_id = 0;
+		let mut current_set_id = initial_set_id;
 		let mut authority_set_changes = Vec::new();
 		let mut scheduled_checkpoint = None;
 		let mut offchain_checkpoint = None;
@@ -805,6 +825,41 @@ mod tests {
 		let (new_set_id, new_authorities) = chain.verify(&warp_sync_proof, &hard_forks);
 		assert_eq!(new_set_id, chain.expected_set_id);
 		assert_eq!(new_authorities, chain.expected_authorities);
+	}
+
+	// A nonzero genesis signing ID must allow fresh clients to warp through multiple rotations
+	// and resume from a partially verified proof.
+	// PROTECTED_REGRESSION: changes require explicit human approval.
+	#[test]
+	fn corrected_genesis_id_is_used_once_across_fragments_and_proof_messages() {
+		let initial = 3;
+		let chain = test_chain_with_initial_set_id(initial);
+		assert!(matches!(
+			WarpSyncProof::generate(
+				&*chain.backend,
+				chain.genesis_hash,
+				&chain.authority_set_changes(),
+				&HardForks::new_initial_set_id(initial + 1),
+			),
+			Err(super::Error::MissingData)
+		));
+		let hard_forks = HardForks::new_initial_set_id(initial);
+		let proof = WarpSyncProof::generate(
+			&*chain.backend,
+			chain.genesis_hash,
+			&chain.authority_set_changes(),
+			&hard_forks,
+		)
+		.unwrap();
+		let expected = (chain.expected_set_id, chain.expected_authorities.clone());
+		assert_eq!(chain.verify(&proof, &hard_forks), expected);
+		let mut first = proof;
+		let tail = first.proofs.split_off(1);
+		first.is_finished = false;
+		let (id, voters) = chain.verify(&first, &hard_forks);
+		assert_eq!(id, initial + 1);
+		let last = WarpSyncProof { proofs: tail, is_finished: true };
+		assert_eq!(last.verify(id, voters, &hard_forks).unwrap(), expected);
 	}
 
 	#[test]

@@ -968,6 +968,83 @@ async fn allows_reimporting_change_blocks() {
 	assert_eq!(block_import.import_block(block()).await.unwrap(), ImportResult::AlreadyInChain);
 }
 
+// Light-state sync must restore already-finalized state without resetting the current voters,
+// including after a forced handoff.
+// PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn known_finalized_header_imports_ordinary_state_before_and_after_forced_handoff() {
+	use sc_client_api::{backend::Finalizer, BlockBackend};
+	for force_handoff in [false, true] {
+		let initial_voters = make_ids(&[Ed25519Keyring::Alice]);
+		let recovered_voters = make_ids(&[Ed25519Keyring::Bob]);
+		let mut source = GrandpaTestNet::new(TestApi::new(initial_voters.clone()), 0, 1);
+		let mut target = GrandpaTestNet::new(TestApi::new(initial_voters.clone()), 0, 1);
+		let target_peer = target.peer(0).client().clone();
+		let client = target_peer.as_client();
+		let (importer, _, link) = target.make_block_import(target_peer);
+		let set = link.lock().as_ref().unwrap().shared_authority_set().clone();
+		let source_client = source.peer(0).client().as_client();
+		if force_handoff {
+			source.peer(0).generate_blocks(1, BlockOrigin::File, |mut b| {
+				add_forced_change(
+					&mut b,
+					0,
+					ScheduledChange { next_authorities: recovered_voters.clone(), delay: 0 },
+				);
+				b.build().unwrap().block
+			});
+			let hash = source_client.info().best_hash;
+			let mut first = BlockImportParams::new(
+				BlockOrigin::File,
+				source_client.header(hash).unwrap().unwrap(),
+			);
+			first.body = source_client.block_body(hash).unwrap();
+			first.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+			assert_matches!(importer.import_block(first).await.unwrap(), ImportResult::Imported(_));
+		}
+		let set_id = if force_handoff { 1 } else { 0 };
+		let voters = if force_handoff { recovered_voters } else { initial_voters };
+		assert_eq!(set.current_authority_list(), (set_id, voters.clone()));
+
+		let hash = source.peer(0).push_blocks(1, false)[0];
+		let header = source_client.header(hash).unwrap().unwrap();
+		let mut headers_only =
+			BlockImportParams::new(BlockOrigin::NetworkInitialSync, header.clone());
+		headers_only.state_action = StateAction::Skip;
+		headers_only.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		assert_matches!(
+			importer.import_block(headers_only).await.unwrap(),
+			ImportResult::Imported(_)
+		);
+		client.finalize_block(hash, None, true).unwrap();
+		assert_eq!(client.info().finalized_hash, hash);
+		assert!(client.storage_pairs(hash, None, None).is_err());
+		assert_eq!(set.warp_sync_authority_set(&hash), None);
+
+		// Restore the state through the same reimport operation as light-state sync.
+		let entries = source_client
+			.storage_pairs(hash, None, None)
+			.unwrap()
+			.map(|(k, v)| (k.0, v.0))
+			.collect();
+		let state = ImportedState {
+			block: hash,
+			state: KeyValueStates::from([(vec![], (entries, vec![]))]),
+		};
+		let mut import = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header);
+		import.import_existing = true;
+		import.state_action = StateAction::ApplyChanges(StorageChanges::Import(state));
+		import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		assert_matches!(importer.import_block(import).await.unwrap(), ImportResult::Imported(_));
+		assert_eq!(client.info().finalized_hash, hash);
+		assert!(client.storage_pairs(hash, None, None).unwrap().next().is_some());
+		assert_eq!(set.current_authority_list(), (set_id, voters.clone()));
+		let persisted: AuthoritySet<Hash, BlockNumber> =
+			aux_schema::load_authorities(&*client).unwrap();
+		assert_eq!(persisted.current(), (set_id, voters.as_slice()));
+	}
+}
+
 #[tokio::test]
 async fn unknown_snapshot_requires_a_verified_grandpa_target_before_import() {
 	let authorities = vec![(Ed25519Keyring::Alice.public().into(), 1)];

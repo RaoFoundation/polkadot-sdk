@@ -991,6 +991,10 @@ impl<N: Ord + Clone> AuthoritySetChanges<N> {
 		Self(Default::default())
 	}
 
+	pub(crate) fn first_set_id(&self) -> Option<SetId> {
+		self.0.first().map(|(id, _)| *id)
+	}
+
 	pub(crate) fn append(&mut self, set_id: u64, block_number: N) {
 		self.0.push((set_id, block_number));
 	}

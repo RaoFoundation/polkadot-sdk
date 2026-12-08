@@ -25,7 +25,7 @@ use std::{
 	sync::Arc,
 };
 
-use sc_client_api::{backend::Backend, utils::is_descendent_of, CallExecutor};
+use sc_client_api::{backend::Backend, utils::is_descendent_of};
 use sc_consensus::{
 	shared_data::{SharedDataLocked, SharedDataLockedUpgradable},
 	BlockCheckParams, BlockImport, BlockImportParams, ImportResult, JustificationImport,
