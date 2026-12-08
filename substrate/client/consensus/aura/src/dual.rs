@@ -43,6 +43,11 @@ pub trait AuraConsensusPair: Send + Sync + Sized + 'static {
 	/// Decode an exact-length raw `AuraApi_authorities` payload from an older runtime.
 	fn decode_legacy_authorities(raw: &[u8]) -> Option<Vec<Self::Public>>;
 
+	/// Raw signer used in pre-upgrade Aura equivocation records, when this pair wraps it.
+	fn legacy_equivocation_id(_public: &Self::Public) -> Option<&[u8; 32]> {
+		None
+	}
+
 	/// Claim a slot when the expected authority is available locally.
 	fn claim_slot(
 		slot: Slot,
@@ -337,6 +342,10 @@ impl AuraConsensusPair for PqAuraPair {
 
 	fn decode_legacy_authorities(raw: &[u8]) -> Option<Vec<Self::Public>> {
 		PqAuthorityId::decode_legacy_authorities(raw)
+	}
+
+	fn legacy_equivocation_id(public: &Self::Public) -> Option<&[u8; 32]> {
+		public.legacy_bytes()
 	}
 
 	fn claim_slot(

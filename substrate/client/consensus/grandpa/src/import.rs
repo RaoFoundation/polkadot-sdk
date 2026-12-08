@@ -370,8 +370,9 @@ where
 		// propagating lookup errors instead of silently dropping handoff digests.
 		let runtime_api = self.inner.runtime_api();
 		let has_pq_api = runtime_api
-			.has_api::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
+			.has_api_with::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>, _>(
 				*header.parent_hash(),
+				|v| v >= 3,
 			)
 			.map_err(|e| {
 				ConsensusError::ClientImport(format!(
@@ -382,9 +383,8 @@ where
 		let allow_legacy_digest = if !has_pq_api {
 			true
 		} else {
-			let pq_from_set_id = runtime_api
-				.pq_grandpa_from_set_id(*header.parent_hash())
-				.map_err(|e| {
+			let pq_from_set_id =
+				runtime_api.pq_grandpa_from_set_id(*header.parent_hash()).map_err(|e| {
 					ConsensusError::ClientImport(format!(
 						"Could not inspect PQ GRANDPA activation at parent {:?}: {e}",
 						header.parent_hash(),
@@ -664,21 +664,19 @@ where
 		let pending_change_key =
 			[sp_core::hashing::twox_128(b"Grandpa"), sp_core::hashing::twox_128(b"PendingChange")]
 				.concat();
-		if verified_set.is_none() {
-			if let sc_consensus::StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(
-				ref imported_state,
-			)) = block.state_action
-			{
-				let has_pending_change = imported_state.state.0.iter().any(|level| {
-					level.state_root.is_empty() &&
-						level.parent_storage_keys.is_empty() &&
-						level.key_values.iter().any(|(key, _)| key == &pending_change_key)
-				});
-				if has_pending_change {
-					return Err(ConsensusError::ClientImport(
-						"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active without a verified warp proof".into(),
+		if let sc_consensus::StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(
+			ref imported_state,
+		)) = block.state_action
+		{
+			let has_pending_change = imported_state.state.0.iter().any(|level| {
+				level.state_root.is_empty() &&
+					level.parent_storage_keys.is_empty() &&
+					level.key_values.iter().any(|(key, _)| key == &pending_change_key)
+			});
+			if has_pending_change {
+				return Err(ConsensusError::ClientImport(
+						"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active because the signing set alone cannot restore its pending handoff".into(),
 					));
-				}
 			}
 		}
 

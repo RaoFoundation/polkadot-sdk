@@ -417,7 +417,8 @@ fn good_commit_leads_to_relay() {
 		set_id: SetId(set_id),
 		message: commit,
 	})
-	.encode();
+	.encode_with_legacy(crate::authorities::PqGrandpaActivation::Legacy(None))
+	.unwrap();
 
 	let id = PeerId::random();
 	let global_topic = super::global_topic::<Block>(set_id);
@@ -572,7 +573,8 @@ fn bad_commit_leads_to_report() {
 		set_id: SetId(set_id),
 		message: commit,
 	})
-	.encode();
+	.encode_with_legacy(crate::authorities::PqGrandpaActivation::Legacy(None))
+	.unwrap();
 
 	let id = PeerId::random();
 	let global_topic = super::global_topic::<Block>(set_id);

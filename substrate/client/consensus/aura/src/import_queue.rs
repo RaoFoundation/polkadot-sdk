@@ -76,16 +76,33 @@ where
 			let expected_author = crate::standalone::slot_author::<P>(slot, &authorities);
 			let should_equiv_check = check_for_equivocation.check_for_equivocation();
 			if let (true, Some(expected)) = (should_equiv_check, expected_author) {
-				if let Some(equivocation_proof) =
+				fn hashes<H: Header, I>(
+					p: sp_consensus_slots::EquivocationProof<H, I>,
+				) -> (H::Hash, H::Hash) {
+					(p.first_header.hash(), p.second_header.hash())
+				}
+				let equivocation = if let Some(raw) = P::legacy_equivocation_id(expected) {
+					check_equivocation(client, slot_now, slot, &header, raw)
+						.map_err(Error::Client)?
+						.map(hashes)
+				} else if matches!(scheme, crate::AuraScheme::Pq(_)) {
+					sc_consensus_slots::check_pq_equivocation(
+						client, slot_now, slot, &header, expected,
+					)
+					.map_err(Error::Client)?
+					.map(hashes)
+				} else {
 					check_equivocation(client, slot_now, slot, &header, expected)
 						.map_err(Error::Client)?
-				{
+						.map(hashes)
+				};
+				if let Some((first, second)) = equivocation {
 					info!(
 						target: LOG_TARGET,
 						"Slot author is equivocating at slot {} with headers {:?} and {:?}",
 						slot,
-						equivocation_proof.first_header.hash(),
-						equivocation_proof.second_header.hash(),
+						first,
+						second,
 					);
 				}
 			}

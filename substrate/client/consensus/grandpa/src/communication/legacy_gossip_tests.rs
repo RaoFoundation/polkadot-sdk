@@ -155,6 +155,14 @@ fn legacy_gossip_rejects_trailing_bytes_and_pq_set_fallback() {
 }
 
 #[test]
+fn mixed_network_accepts_only_forwardable_commit_bytes() {
+	let activation = PqGrandpaActivation::Legacy(Some(1));
+	let raw = legacy_commit();
+	let message = GossipMessage::<Block>::decode_wire(&raw, activation).unwrap();
+	assert!(GossipMessage::<Block>::decode_wire(&message.encode(), activation).is_err());
+}
+
+#[test]
 fn current_commit_retains_normal_decode() {
 	let message = GossipMessage::<Block>::Commit(FullCommitMessage {
 		round: Round(7),

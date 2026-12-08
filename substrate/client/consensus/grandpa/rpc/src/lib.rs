@@ -63,8 +63,11 @@ pub trait GrandpaApi<Notification, Hash, Number> {
 
 	/// Prove finality for the given block number by returning the Justification for the last block
 	/// in the set and all the intermediary headers to link them together.
-	#[method(name = "grandpa_proveFinality")]
-	async fn prove_finality(&self, block: Number) -> Result<Option<EncodedFinalityProof>, Error>;
+	#[method(name = "grandpa_proveFinality", with_extensions)]
+	async fn prove_finality(
+		&self,
+		block: Number,
+	) -> Result<Option<EncodedFinalityProof>, jsonrpsee::types::ErrorObjectOwned>;
 }
 
 /// Provides RPC methods for interacting with GRANDPA.
@@ -119,11 +122,16 @@ where
 
 	async fn prove_finality(
 		&self,
+		ext: &jsonrpsee::Extensions,
 		block: NumberFor<Block>,
-	) -> Result<Option<EncodedFinalityProof>, Error> {
+	) -> Result<Option<EncodedFinalityProof>, jsonrpsee::types::ErrorObjectOwned> {
+		ext.get::<sc_rpc::DenyUnsafe>()
+			.copied()
+			.unwrap_or(sc_rpc::DenyUnsafe::Yes)
+			.check_if_safe()?;
 		self.finality_proof_provider.rpc_prove_finality(block).map_err(|e| {
 			warn!("Error proving finality: {}", e);
-			error::Error::ProveFinalityFailed(e)
+			error::Error::ProveFinalityFailed(e).into()
 		})
 	}
 }
@@ -193,7 +201,8 @@ mod tests {
 		fn rpc_prove_finality(
 			&self,
 			_block: NumberFor<Block>,
-		) -> Result<Option<EncodedFinalityProof>, sc_consensus_grandpa::FinalityProofError> {
+		) -> Result<Option<EncodedFinalityProof>, sc_consensus_grandpa::FinalityProofError>
+		{
 			Ok(Some(EncodedFinalityProof(
 				self.finality_proof
 					.as_ref()
@@ -392,9 +401,11 @@ mod tests {
 			sub.next().await.unwrap().unwrap();
 		// A legacy consumer gets exactly the same bytes as a stored finality proof.
 		type LegacyCommit = finality_grandpa::Commit<H256, u64, [u8; 64], [u8; 32]>;
-		let (round, commit, ancestry) = <(u64, LegacyCommit, Vec<Header>) as codec::DecodeAll>::decode_all(
-			&mut &recv_justification[..],
-		).unwrap();
+		let (round, commit, ancestry) =
+			<(u64, LegacyCommit, Vec<Header>) as codec::DecodeAll>::decode_all(
+				&mut &recv_justification[..],
+			)
+			.unwrap();
 		assert_eq!(round, justification.justification.round);
 		assert_eq!(commit.target_hash, justification.justification.commit.target_hash);
 		assert_eq!(commit.precommits[0].id, Ed25519Keyring::Alice.public().0);
@@ -413,8 +424,11 @@ mod tests {
 			justification: create_justification().encode(),
 			unknown_headers: vec![header(2)],
 		};
-		let (rpc, _) =
+		let (mut rpc, _) =
 			setup_io_handler_with_finality_proofs(TestVoterState, Some(finality_proof.clone()));
+		rpc.extensions_mut().insert(sc_rpc::DenyUnsafe::Yes);
+		assert!(rpc.call::<_, sp_core::Bytes>("grandpa_proveFinality", [42]).await.is_err());
+		rpc.extensions_mut().insert(sc_rpc::DenyUnsafe::No);
 
 		let bytes: sp_core::Bytes = rpc.call("grandpa_proveFinality", [42]).await.unwrap();
 		let finality_proof_rpc: FinalityProof<Header> = Decode::decode(&mut &bytes[..]).unwrap();

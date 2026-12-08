@@ -62,13 +62,62 @@ where
 	C: AuxStore,
 	P: Clone + Encode + Decode + PartialEq,
 {
+	check_equivocation_in(
+		backend,
+		slot_now,
+		slot,
+		header,
+		signer,
+		SLOT_HEADER_MAP_KEY,
+		SLOT_HEADER_START,
+	)
+}
+
+/// Checks a tagged PQ Aura signer in its own auxiliary database namespace.
+pub fn check_pq_equivocation<C, H, P>(
+	backend: &C,
+	slot_now: Slot,
+	slot: Slot,
+	header: &H,
+	signer: &P,
+) -> ClientResult<Option<EquivocationProof<H, P>>>
+where
+	H: Header,
+	C: AuxStore,
+	P: Clone + Encode + Decode + PartialEq,
+{
+	check_equivocation_in(
+		backend,
+		slot_now,
+		slot,
+		header,
+		signer,
+		b"aura_pq_header_map",
+		b"aura_pq_header_start",
+	)
+}
+
+fn check_equivocation_in<C, H, P>(
+	backend: &C,
+	slot_now: Slot,
+	slot: Slot,
+	header: &H,
+	signer: &P,
+	map_key: &[u8],
+	start_key: &[u8],
+) -> ClientResult<Option<EquivocationProof<H, P>>>
+where
+	H: Header,
+	C: AuxStore,
+	P: Clone + Encode + Decode + PartialEq,
+{
 	// We don't check equivocations for old headers out of our capacity.
 	if slot_now.saturating_sub(*slot) > MAX_SLOT_CAPACITY {
 		return Ok(None)
 	}
 
 	// Key for this slot.
-	let mut curr_slot_key = SLOT_HEADER_MAP_KEY.to_vec();
+	let mut curr_slot_key = map_key.to_vec();
 	slot.using_encoded(|s| curr_slot_key.extend(s));
 
 	// Get headers of this slot.
@@ -76,7 +125,7 @@ where
 		load_decode::<_, Vec<(H, P)>>(backend, &curr_slot_key[..])?.unwrap_or_else(Vec::new);
 
 	// Get first slot saved.
-	let slot_header_start = SLOT_HEADER_START.to_vec();
+	let slot_header_start = start_key.to_vec();
 	let first_saved_slot = load_decode::<_, Slot>(backend, &slot_header_start[..])?.unwrap_or(slot);
 
 	if slot_now < first_saved_slot {
@@ -109,7 +158,7 @@ where
 	let mut new_first_saved_slot = first_saved_slot;
 
 	if *slot_now - *first_saved_slot >= PRUNING_BOUND {
-		let prefix = SLOT_HEADER_MAP_KEY.to_vec();
+		let prefix = map_key.to_vec();
 		new_first_saved_slot = slot_now.saturating_sub(MAX_SLOT_CAPACITY);
 
 		for s in u64::from(first_saved_slot)..new_first_saved_slot.into() {
@@ -153,6 +202,24 @@ mod test {
 		};
 
 		header
+	}
+
+	#[test]
+	fn pq_records_do_not_replace_legacy_slot_history() {
+		let client = substrate_test_runtime_client::new();
+		let raw = [1u8; 32];
+		let tagged = vec![2u8; 1313];
+		let first = create_header(1);
+		let sibling = create_header(1);
+		let slot = 2.into();
+		assert!(check_equivocation(&client, slot, slot, &first, &raw).unwrap().is_none());
+		assert!(super::check_pq_equivocation(&client, slot, slot, &first, &tagged)
+			.unwrap()
+			.is_none());
+		assert!(check_equivocation(&client, slot, slot, &sibling, &raw).unwrap().is_some());
+		assert!(super::check_pq_equivocation(&client, slot, slot, &sibling, &tagged)
+			.unwrap()
+			.is_some());
 	}
 
 	#[test]

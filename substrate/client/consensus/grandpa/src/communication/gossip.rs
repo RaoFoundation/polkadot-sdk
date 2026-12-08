@@ -354,8 +354,19 @@ impl<Block: BlockT> GossipMessage<Block> {
 		bytes: &[u8],
 		pq_grandpa_from_set_id: PqGrandpaActivation,
 	) -> Result<Self, codec::Error> {
-		if let Ok(message) = Self::decode_all(&mut &bytes[..]) {
-			return Ok(message)
+		Self::decode_wire(bytes, pq_grandpa_from_set_id)
+			.or_else(|_| Self::decode_all(&mut &bytes[..]))
+	}
+
+	/// Decode only the wire representation that can be forwarded to peers in this set.
+	pub(super) fn decode_wire(
+		bytes: &[u8],
+		pq_grandpa_from_set_id: PqGrandpaActivation,
+	) -> Result<Self, codec::Error> {
+		// Select the wire codec from the message's set before decoding. Relayed
+		// bytes for a pre-PQ set must also be readable by legacy peers.
+		if !matches!(bytes.first(), Some(0 | 1 | 4)) {
+			return Self::decode_all(&mut &bytes[..])
 		}
 		let mut input = bytes;
 		let variant = u8::decode(&mut input)?;
@@ -369,10 +380,10 @@ impl<Block: BlockT> GossipMessage<Block> {
 		};
 
 		let PqGrandpaActivation::Legacy(activation) = pq_grandpa_from_set_id else {
-			return Err("legacy gossip fallback is unavailable".into())
+			return Self::decode_all(&mut &bytes[..])
 		};
 		if activation.is_some_and(|activation| set_id.0 >= activation) {
-			return Err("PQ-set gossip must use the current authority codec".into())
+			return Self::decode_all(&mut &bytes[..])
 		}
 
 		#[derive(Decode)]
@@ -1660,7 +1671,7 @@ impl<Block: BlockT> GossipValidator<Block> {
 
 		let action = {
 			let activation = self.inner.read().pq_grandpa_from_set_id;
-			match GossipMessage::<Block>::decode_with_legacy(data, activation) {
+			match GossipMessage::<Block>::decode_wire(data, activation) {
 				Ok(GossipMessage::Vote(ref message)) => {
 					message_name = Some("vote");
 					self.inner.write().validate_round_message(who, message)

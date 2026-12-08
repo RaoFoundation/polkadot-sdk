@@ -589,9 +589,13 @@ where
 	C::Api: ApiExt<B> + PqConsensusApi<B>,
 {
 	let runtime_api = client.runtime_api();
-	if !runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
-		ConsensusError::ClientImport(format!("could not inspect PQ Aura activation API: {error}"))
-	})? {
+	if !runtime_api
+		.has_api_with::<dyn PqConsensusApi<B>, _>(parent_hash, |v| v >= 3)
+		.map_err(|error| {
+			ConsensusError::ClientImport(format!(
+				"could not inspect PQ Aura activation API: {error}"
+			))
+		})? {
 		return Ok(None)
 	}
 	let from_slot = runtime_api.pq_aura_from_slot(parent_hash).map_err(|error| {
@@ -614,10 +618,12 @@ where
 	C::Api: AuraApi<B, P::ApiAuthorityId> + ApiExt<B> + PqConsensusApi<B>,
 {
 	let runtime_api = client.runtime_api();
-	let has_pq_api = runtime_api.has_api::<dyn PqConsensusApi<B>>(parent_hash).map_err(|error| {
-		log::warn!(target: LOG_TARGET, "Could not detect PQ Aura API at {parent_hash:?}: {error:?}");
-		ConsensusError::InvalidAuthoritiesSet
-	})?;
+	let has_pq_api = runtime_api
+		.has_api_with::<dyn PqConsensusApi<B>, _>(parent_hash, |v| v >= 3)
+		.map_err(|error| {
+			log::warn!(target: LOG_TARGET, "Could not detect PQ Aura API at {parent_hash:?}: {error:?}");
+			ConsensusError::InvalidAuthoritiesSet
+		})?;
 
 	if !has_pq_api {
 		match compatibility_mode {
