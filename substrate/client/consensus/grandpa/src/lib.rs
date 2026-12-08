@@ -657,6 +657,66 @@ where
 	))
 }
 
+const PQ_SCAN_KEY: &[u8] = b"grandpa_pq_recovery_frontier_v1";
+
+#[derive(codec::Encode, codec::Decode, PartialEq)]
+struct RecoveryFrontier<H> {
+	finalized: H,
+	authority_state: [u8; 32],
+	hard_forks: Vec<H>,
+	tips: Vec<H>,
+	stale_tips: Vec<H>,
+}
+
+/// Walk only unexplored portions of the live forks. A branch contributes signals only
+/// once it connects to finality or to a path already checked against that finalized hash.
+fn scan_recovery_forks<Block: BlockT, Signal>(
+	frontier: &mut RecoveryFrontier<Block::Hash>,
+	finalized_number: NumberFor<Block>,
+	leaves: Vec<Block::Hash>,
+	mut read: impl FnMut(Block::Hash) -> ClientResult<Block::Header>,
+	mut signal: impl FnMut(&Block::Header) -> Option<Signal>,
+) -> ClientResult<Vec<Signal>> {
+	use sp_runtime::traits::Header;
+	let mut checked: HashSet<_> = frontier.tips.iter().copied().collect();
+	checked.insert(frontier.finalized);
+	let mut stale: HashSet<_> = frontier.stale_tips.iter().copied().collect();
+	let mut tips = Vec::new();
+	let mut stale_tips = Vec::new();
+	let mut signals = Vec::new();
+	for leaf in leaves {
+		let mut hash = leaf;
+		let mut path = Vec::new();
+		let start = signals.len();
+		while !checked.contains(&hash) && !stale.contains(&hash) {
+			let header = read(hash)?;
+			if *header.number() <= finalized_number {
+				break
+			}
+			path.push(hash);
+			signals.extend(signal(&header));
+			hash = *header.parent_hash();
+		}
+		if checked.contains(&hash) {
+			checked.extend(path);
+			if leaf != frontier.finalized {
+				tips.push(leaf);
+			}
+		} else {
+			stale.extend(path);
+			stale_tips.push(leaf);
+			signals.truncate(start);
+		}
+	}
+	tips.sort_unstable();
+	tips.dedup();
+	frontier.tips = tips;
+	stale_tips.sort_unstable();
+	stale_tips.dedup();
+	frontier.stale_tips = stale_tips;
+	Ok(signals)
+}
+
 /// A v498 importer may have stored a handoff header without recording its tagged
 /// voters. Recover from locally executed headers before starting the voter or
 /// requesting justifications. Finalization still authenticates ordinary handoffs.
@@ -744,42 +804,64 @@ where
 
 	let leaves = futures::executor::block_on(select_chain.leaves())
 		.map_err(|err| ClientError::Backend(err.to_string()))?;
-	let mut seen = HashSet::new();
-	let mut signals = Vec::new();
-	for leaf in leaves {
-		if leaf == info.finalized_hash || !ancestry(&info.finalized_hash, &leaf)? {
-			continue
-		}
-		let mut hash = leaf;
-		while hash != info.finalized_hash && seen.insert(hash) {
-			let header = client
-				.header(hash)?
-				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))?;
-			let forced = import::find_forced_change_exact::<Block>(&header);
-			let signal = match forced {
-				Some((median_last_finalized, change)) =>
-					Some((DelayKind::Best { median_last_finalized }, change)),
-				None => import::find_scheduled_change_exact::<Block>(&header)
-					.map(|change| (DelayKind::Finalized, change)),
-			};
-			if let Some((delay_kind, change)) = signal {
-				if change.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
-					!hard_forks.iter().any(|fork| fork.block.0 == hash)
-				{
-					signals.push(PendingChange {
-						next_authorities: change.next_authorities,
-						delay: change.delay,
-						canon_height: *header.number(),
-						canon_hash: hash,
-						delay_kind,
-					});
-				}
-			}
-			hash = *header.parent_hash();
+	let previous: Option<RecoveryFrontier<Block::Hash>> =
+		aux_schema::load_decode(client, PQ_SCAN_KEY)?;
+	let mut frontier = RecoveryFrontier {
+		finalized: info.finalized_hash,
+		authority_state: sp_core::blake2_256(&set.encode_for_aux()),
+		hard_forks: hard_forks.iter().map(|fork| fork.block.0).collect(),
+		tips: Vec::new(),
+		stale_tips: Vec::new(),
+	};
+	// A reverted voter database must rediscover pending changes, even if the same
+	// header hashes have since been imported again by an older binary.
+	if let Some(previous) = &previous {
+		if previous.finalized == frontier.finalized &&
+			previous.authority_state == frontier.authority_state &&
+			previous.hard_forks == frontier.hard_forks
+		{
+			frontier.tips.clone_from(&previous.tips);
+			frontier.stale_tips.clone_from(&previous.stale_tips);
 		}
 	}
-	if signals.is_empty() && handoff.is_none() {
-		return Ok(())
+	let mut signals = scan_recovery_forks::<Block, _>(
+		&mut frontier,
+		info.finalized_number,
+		leaves,
+		|hash| {
+			client
+				.header(hash)?
+				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))
+		},
+		|header| {
+			let (delay_kind, change) = match import::find_forced_change_exact::<Block>(header) {
+				Some((median_last_finalized, change)) =>
+					(DelayKind::Best { median_last_finalized }, change),
+				None =>
+					(DelayKind::Finalized, import::find_scheduled_change_exact::<Block>(header)?),
+			};
+			let hash = header.hash();
+			(change.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+				!hard_forks.iter().any(|fork| fork.block.0 == hash))
+			.then_some(PendingChange {
+				next_authorities: change.next_authorities,
+				delay: change.delay,
+				canon_height: *header.number(),
+				canon_hash: hash,
+				delay_kind,
+			})
+		},
+	)?;
+	// A previously scanned forced change may have matured or become canonical since
+	// the last restart. Its signal header need not be read again to check enactment.
+	for pending in set.pending_changes() {
+		if matches!(pending.delay_kind, DelayKind::Best { .. }) &&
+			pending.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+			!hard_forks.iter().any(|fork| fork.block.0 == pending.canon_hash) &&
+			!signals.iter().any(|signal| signal.canon_hash == pending.canon_hash)
+		{
+			signals.push(pending.clone());
+		}
 	}
 	signals.sort_by_key(|signal| signal.canon_height);
 	let mut changed = handoff.is_some();
@@ -825,9 +907,14 @@ where
 			}
 		}
 	}
+	use codec::Encode;
 	if changed {
+		frontier.authority_state = sp_core::blake2_256(&set.encode_for_aux());
+		let encoded = frontier.encode();
 		aux_schema::update_authority_set::<Block, _, _>(&set, handoff.as_ref(), |values| {
-			client.insert_aux(values, None)
+			let mut values = values.to_vec();
+			values.push((PQ_SCAN_KEY, &encoded));
+			client.insert_aux(&values, None)
 		})?;
 		if let Some(handoff) = handoff {
 			persistent.set_state = environment::VoterSetState::live(
@@ -840,6 +927,8 @@ where
 		*persistent.authority_set.inner() = set;
 		persistent.authority_set.sync_pq_grandpa_activation();
 		info!(target: LOG_TARGET, "Recovered GRANDPA authority changes from unfinalized local headers");
+	} else if previous.as_ref() != Some(&frontier) {
+		client.insert_aux(&[(PQ_SCAN_KEY, frontier.encode().as_slice())], None)?;
 	}
 	Ok(())
 }

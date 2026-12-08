@@ -920,6 +920,102 @@ async fn force_change_to_new_set() {
 	run_to_completion(25, net, peers_a).await;
 }
 
+#[test]
+fn recovery_frontier_reads_only_new_headers_and_discards_dead_forks() {
+	type Header = <Block as BlockT>::Header;
+	let header = |number, parent, tag| {
+		Header::new(number, H256::from_low_u64_be(tag), H256::zero(), parent, Default::default())
+	};
+	let finalized = H256::from_low_u64_be(42);
+	let first = header(2, finalized, 1);
+	let left = header(3, first.hash(), 2);
+	let right = header(3, first.hash(), 3);
+	let extension = header(4, right.hash(), 4);
+	let stale_base = header(1, H256::zero(), 5);
+	let stale = header(2, stale_base.hash(), 6);
+	let headers = [&first, &left, &right, &extension, &stale, &stale_base];
+	let mut frontier = RecoveryFrontier {
+		finalized,
+		authority_state: [0; 32],
+		hard_forks: Vec::new(),
+		tips: Vec::new(),
+		stale_tips: Vec::new(),
+	};
+	let scan = |frontier: &mut RecoveryFrontier<_>, leaves| {
+		let mut reads = Vec::new();
+		let signals = scan_recovery_forks::<Block, _>(
+			frontier,
+			1,
+			leaves,
+			|hash| {
+				reads.push(hash);
+				headers
+					.iter()
+					.find(|h| h.hash() == hash)
+					.map(|h| (**h).clone())
+					.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))
+			},
+			|h| Some(h.hash()),
+		)
+		.unwrap();
+		(reads, signals)
+	};
+	let (reads, signals) = scan(&mut frontier, vec![left.hash(), right.hash(), stale.hash()]);
+	assert_eq!(reads.len(), 5);
+	assert_eq!(signals.len(), 3);
+	assert!(!signals.contains(&stale.hash()));
+	let mut restored = RecoveryFrontier::decode_all(&mut &frontier.encode()[..]).unwrap();
+	let (reads, _) = scan(&mut restored, vec![left.hash(), right.hash(), stale.hash()]);
+	assert!(reads.is_empty());
+	let (reads, signals) = scan(&mut restored, vec![left.hash(), extension.hash()]);
+	assert_eq!(reads, vec![extension.hash()]);
+	assert_eq!(signals, reads);
+}
+
+#[tokio::test]
+async fn startup_checkpoints_classical_forks_even_without_a_handoff() {
+	let voters = make_ids(&[Ed25519Keyring::Alice]);
+	let mut net = GrandpaTestNet::new(TestApi::new(voters), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+	for count in [3, 0, 2] {
+		if count != 0 {
+			net.peer(0).push_blocks(count, false);
+		}
+		let _ = net.make_block_import(peer.clone());
+		let frontier: RecoveryFrontier<Hash> =
+			aux_schema::load_decode(&*client, PQ_SCAN_KEY).unwrap().unwrap();
+		assert_eq!(frontier.finalized, client.info().finalized_hash);
+		assert_eq!(frontier.tips, vec![client.info().best_hash]);
+	}
+}
+
+#[tokio::test]
+async fn a_reverted_authority_database_invalidates_the_recovery_frontier() {
+	let initial = make_ids(&[Ed25519Keyring::Alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq = AuthorityId::new(scheme, scheme.public_from_seed(&[9; 32]).unwrap()).unwrap();
+	let mut net = GrandpaTestNet::new(TestApi::new(initial), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+	let before = aux_schema::load_authorities::<_, Hash, BlockNumber>(&*client).unwrap();
+	let hashes = net.peer(0).generate_blocks(1, BlockOrigin::File, |mut builder| {
+		add_scheduled_change(
+			&mut builder,
+			ScheduledChange { next_authorities: vec![(pq.clone(), 1)], delay: 0 },
+		);
+		builder.build().unwrap().block
+	});
+	let (_, just, _) = net.make_block_import(peer.clone());
+	assert_eq!(just.unwrap().on_start().await, vec![(hashes[0], 1)]);
+	aux_schema::update_authority_set::<Block, _, _>(&before, None, |values| {
+		client.insert_aux(values, None)
+	})
+	.unwrap();
+	let (_, just, _) = net.make_block_import(peer);
+	assert_eq!(just.unwrap().on_start().await, vec![(hashes[0], 1)]);
+}
+
 // PROTECTED_REGRESSION: startup restores a typed handoff missed by a legacy importer and finalizes
 // with the mixed set; changes require explicit human approval.
 #[tokio::test]
