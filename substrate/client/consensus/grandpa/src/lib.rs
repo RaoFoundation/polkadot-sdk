@@ -667,15 +667,17 @@ fn recover_missed_pq_changes<Block: BlockT, C, SC>(
 	persistent: &mut aux_schema::PersistentData<Block>,
 ) -> ClientResult<()>
 where
-	C: AuxStore + HeaderBackend<Block> + HeaderMetadata<Block, Error = ClientError> + ProvideRuntimeApi<Block>,
+	C: AuxStore
+		+ HeaderBackend<Block>
+		+ HeaderMetadata<Block, Error = ClientError>
+		+ ProvideRuntimeApi<Block>,
 	C::Api: ApiExt<Block> + PqGrandpaConsensusApi<Block>,
 	SC: SelectChain<Block>,
 {
 	use authorities::{DelayKind, PendingChange};
 	use sp_runtime::traits::Header;
 	let info = client.info();
-	if info.best_number == info.finalized_number ||
-		persistent
+	if persistent
 			.authority_set
 			.inner()
 			.current_authorities
@@ -686,6 +688,60 @@ where
 	}
 
 	let ancestry = is_descendent_of(client, None);
+	let mut set = persistent.authority_set.inner().clone();
+	let mut handoff = None;
+
+	// The outgoing voters can finalize the zero-delay handoff itself. The legacy
+	// importer then stops at that block with the previous set still in aux. Its
+	// finalized header already authenticates the ordinary change.
+	if !info.finalized_number.is_zero() &&
+		!hard_forks.iter().any(|fork| fork.block.0 == info.finalized_hash)
+	{
+		let header = client
+			.header(info.finalized_hash)?
+			.ok_or_else(|| ClientError::UnknownBlock(format!("{:?}", info.finalized_hash)))?;
+		if let Some(change) = import::find_scheduled_change_exact::<Block>(&header).filter(|c| {
+			c.delay.is_zero() &&
+				c.next_authorities.iter().any(|(id, _)| id.scheme().is_some()) &&
+				import::find_forced_change_exact::<Block>(&header).is_none()
+		}) {
+			let next_id = set
+				.set_id
+				.checked_add(1)
+				.ok_or_else(|| ClientError::Backend("GRANDPA set ID overflow".into()))?;
+			let mut history = set.authority_set_changes.clone();
+			history.append(set.set_id, info.finalized_number);
+			let mut next = authorities::AuthoritySet::new(
+				change.next_authorities,
+				next_id,
+				fork_tree::ForkTree::new(),
+				Vec::new(),
+				history,
+			)
+			.ok_or_else(|| {
+				ClientError::Backend("Invalid finalized GRANDPA authority set".into())
+			})?;
+			let mut pending = set.pending_changes().cloned().collect::<Vec<_>>();
+			pending.sort_by_key(|change| change.canon_height);
+			for pending in pending {
+				if pending.effective_number() > info.finalized_number &&
+					(ancestry(&info.finalized_hash, &pending.canon_hash)? ||
+						ancestry(&pending.canon_hash, &info.finalized_hash)?)
+				{
+					next.add_pending_change(pending, &ancestry)
+						.map_err(|err| ClientError::Backend(err.to_string()))?;
+				}
+			}
+			handoff = Some(NewAuthoritySet {
+				canon_hash: info.finalized_hash,
+				canon_number: info.finalized_number,
+				set_id: next_id,
+				authorities: next.current_authorities.clone(),
+			});
+			set = next;
+		}
+	}
+
 	let leaves = futures::executor::block_on(select_chain.leaves())
 		.map_err(|err| ClientError::Backend(err.to_string()))?;
 	let mut seen = HashSet::new();
@@ -722,13 +778,11 @@ where
 			hash = *header.parent_hash();
 		}
 	}
-	if signals.is_empty() {
+	if signals.is_empty() && handoff.is_none() {
 		return Ok(())
 	}
 	signals.sort_by_key(|signal| signal.canon_height);
-	let mut set = persistent.authority_set.inner().clone();
-	let mut changed = false;
-	let mut handoff = None;
+	let mut changed = handoff.is_some();
 	for signal in signals {
 		if !set.pending_changes().any(|pending| pending.canon_hash == signal.canon_hash) {
 			set.add_pending_change(signal.clone(), &ancestry)

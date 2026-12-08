@@ -1011,6 +1011,44 @@ async fn late_upgrade_recovers_missed_mixed_handoff_and_finalizes_head() {
 	assert_eq!(client.info().finalized_hash, head);
 }
 
+// A v498 voter can finalize the handoff itself and stall. Replacing the binary must restore the set
+// exactly once. PROTECTED_REGRESSION: changes require explicit human approval.
+#[tokio::test]
+async fn late_upgrade_recovers_a_handoff_at_the_finalized_tip() {
+	use sc_client_api::backend::Finalizer;
+	let initial = make_ids(&[Ed25519Keyring::Alice]);
+	let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+	let pq = AuthorityId::new(scheme, scheme.public_from_seed(&[6; 32]).unwrap()).unwrap();
+	let mixed = vec![(initial[0].0.clone(), 3), (pq, 1)];
+	let mut net = GrandpaTestNet::new(TestApi::new(initial), 1, 0);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+	let mut builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(client.info().genesis_hash)
+		.fetch_parent_block_number(&*client)
+		.unwrap()
+		.build()
+		.unwrap();
+	add_scheduled_change(
+		&mut builder,
+		ScheduledChange { next_authorities: mixed.clone(), delay: 0 },
+	);
+	let block = builder.build().unwrap().block;
+	let handoff = block.header.hash();
+	let mut params = BlockImportParams::new(BlockOrigin::File, block.header);
+	params.body = Some(block.extrinsics);
+	params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	(&*client).import_block(params).await.unwrap();
+	client.finalize_block(handoff, None, true).unwrap();
+	for _ in 0..2 {
+		let (_, _, link) = net.make_block_import(peer.clone());
+		assert_eq!(
+			link.lock().as_ref().unwrap().shared_authority_set().current_authority_list(),
+			(1, mixed.clone()),
+		);
+	}
+}
+
 #[tokio::test]
 async fn allows_reimporting_change_blocks() {
 	let peers_a = &[Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie];
