@@ -969,6 +969,36 @@ async fn allows_reimporting_change_blocks() {
 }
 
 #[tokio::test]
+async fn unknown_snapshot_requires_a_verified_grandpa_target_before_import() {
+	let authorities = vec![(Ed25519Keyring::Alice.public().into(), 1)];
+	let mut source = GrandpaTestNet::new(TestApi::new(authorities.clone()), 0, 1);
+	source.peer(0).push_blocks(1, false);
+	let source_client = source.peer(0).client().as_client();
+	let hash = source_client.info().best_hash;
+	let header = source_client.header(hash).unwrap().unwrap();
+	let entries = source_client
+		.storage_pairs(hash, None, None)
+		.unwrap()
+		.map(|(key, value)| (key.0, value.0))
+		.collect();
+	let state = ImportedState {
+		block: hash,
+		state: KeyValueStates::from([(Vec::new(), (entries, Vec::new()))]),
+	};
+	let mut import = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header);
+	import.state_action = StateAction::ApplyChanges(StorageChanges::Import(state));
+	import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+
+	let mut target = GrandpaTestNet::new(TestApi::new(authorities), 0, 1);
+	let peer = target.peer(0).client().clone();
+	let client = peer.as_client();
+	let (block_import, _, _) = target.make_block_import(peer);
+	let err = block_import.import_block(import).await.unwrap_err();
+	assert!(err.to_string().contains("verified for its target hash"));
+	assert_eq!(client.status(hash).unwrap(), sp_blockchain::BlockStatus::Unknown);
+}
+
+#[tokio::test]
 async fn state_import_uses_warp_verified_authority_set() {
 	let runtime_authorities =
 		make_ids(&[Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie]);

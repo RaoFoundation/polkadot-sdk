@@ -659,39 +659,15 @@ where
 				NewAuthoritySet { canon_number: number, canon_hash: hash, set_id, authorities };
 			Ok((authority_set, new_set))
 		};
-		let warp_sync_authority_set = if let Some((set_id, authorities)) =
-			self.authority_set.warp_sync_authority_set(&hash)
-		{
-			log::debug!(
-				target: LOG_TARGET,
-				"Using GRANDPA set ID {} verified by the warp proof for imported state at {:?}.",
-				set_id,
-				hash,
-			);
-			let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
-			crate::aux_schema::update_authority_set::<Block, _, _>(
-				&authority_set,
-				Some(&new_set),
-				|insert| {
-					block.auxiliary.extend(
-						insert.iter().map(|(key, value)| (key.to_vec(), Some(value.to_vec()))),
-					)
-				},
-			);
-			Some((authority_set, new_set))
-		} else {
-			None
-		};
+		let verified_set = self.authority_set.warp_sync_authority_set(&hash);
 
-		let pending_change_key = [
-			sp_core::hashing::twox_128(b"Grandpa"),
-			sp_core::hashing::twox_128(b"PendingChange"),
-		]
-		.concat();
-		if warp_sync_authority_set.is_none() {
-			if let sc_consensus::StateAction::ApplyChanges(
-				sc_consensus::StorageChanges::Import(ref imported_state),
-			) = block.state_action
+		let pending_change_key =
+			[sp_core::hashing::twox_128(b"Grandpa"), sp_core::hashing::twox_128(b"PendingChange")]
+				.concat();
+		if verified_set.is_none() {
+			if let sc_consensus::StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(
+				ref imported_state,
+			)) = block.state_action
 			{
 				let has_pending_change = imported_state.state.0.iter().any(|level| {
 					level.state_root.is_empty() &&
@@ -706,65 +682,28 @@ where
 			}
 		}
 
-		// Force imported state finality.
+		// Light-state sync downloads state for an already-finalized header. The
+		// InChain path keeps its existing voter state. For an unknown header, only
+		// a verified warp proof supplies the signing set ID. Runtime CurrentSetId
+		// may have counted a scheduled change superseded by a forced handoff.
+		let (set_id, authorities) = verified_set.ok_or_else(|| ConsensusError::ClientImport(
+			"Cannot import an unknown GRANDPA snapshot without an authority set verified for its target hash".into()
+		))?;
+		let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
+		crate::aux_schema::update_authority_set::<Block, _, _>(
+			&authority_set,
+			Some(&new_set),
+			|insert| {
+				block
+					.auxiliary
+					.extend(insert.iter().map(|(key, value)| (key.to_vec(), Some(value.to_vec()))));
+			},
+		);
 		block.finalized = true;
 		let import_result = (&*self.inner).import_block(block).await;
 		match import_result {
 			Ok(ImportResult::Imported(aux)) => {
-				// We've just imported a new state. We trust the sync module has verified
-				// finality proofs and that the state is correct and final. A warp proof also
-				// authenticates the authority set; other state sync modes read it from state.
 				self.authority_set_hard_forks.lock().clear();
-				let (authority_set, new_set) = match warp_sync_authority_set {
-					Some(authority_set) => authority_set,
-					None => {
-						if self
-							.inner
-							.storage(hash, &sp_core::storage::StorageKey(pending_change_key))
-							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
-							.is_some()
-						{
-							return Err(ConsensusError::ClientImport(
-								"Cannot initialize GRANDPA authority set from state snapshot while a delayed PendingChange is active without a verified warp proof".into(),
-							));
-						}
-						let pq_api_version = self
-							.inner
-							.runtime_api()
-							.api_version::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>>(
-								hash,
-							)
-							.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-						let authorities = if pq_api_version.is_some_and(|v| v >= 3) {
-							self.inner
-								.runtime_api()
-								.pq_grandpa_authorities(hash)
-								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
-						} else {
-							let raw = self
-								.inner
-								.executor()
-								.call(
-									hash,
-									"GrandpaApi_grandpa_authorities",
-									&[],
-									sp_api::CallContext::Offchain,
-								)
-								.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-							subtensor_pq_consensus::PqAuthorityId::decode_legacy_weighted_authorities(&raw)
-								.ok_or(ConsensusError::InvalidAuthoritiesSet)?
-						};
-						let set_id = self.current_set_id(hash)?;
-						let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
-						crate::aux_schema::update_authority_set::<Block, _, _>(
-							&authority_set,
-							None,
-							|insert| self.inner.insert_aux(insert, []),
-						)
-						.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
-						(authority_set, new_set)
-					},
-				};
 				*self.authority_set.inner_locked() = authority_set;
 				self.authority_set.sync_pq_grandpa_activation();
 				self.authority_set.clear_warp_sync_authority_set();

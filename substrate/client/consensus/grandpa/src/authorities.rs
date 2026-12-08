@@ -207,6 +207,12 @@ impl<H, N> SharedAuthoritySet<H, N> {
 		self.set_pq_grandpa_from_set_id(activation);
 	}
 
+	/// Return the client signing set ID and weighted authorities from the same handoff state.
+	pub fn current_authority_list(&self) -> (SetId, AuthorityList) {
+		let set = self.inner();
+		(set.set_id, set.current_authorities.clone())
+	}
+
 	/// Atomically snapshot the current `(set_id, voters, activation)` tuple under a single lock.
 	pub(crate) fn current_set_and_activation(
 		&self,

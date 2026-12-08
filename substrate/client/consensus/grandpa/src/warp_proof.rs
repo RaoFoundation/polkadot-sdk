@@ -417,6 +417,7 @@ where
 	backend: Arc<Backend>,
 	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
 	hard_forks: HardForks<Block>,
+	retain_verified_set: bool,
 }
 
 /// Contains the data needed to verify a warp sync proof for hard forks
@@ -488,7 +489,15 @@ where
 		authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
 		hard_forks: HardForks<Block>,
 	) -> Self {
-		NetworkProvider { backend, authority_set, hard_forks }
+		let retain_verified_set = hard_forks.authority_set_checkpoints().is_some();
+		NetworkProvider { backend, authority_set, hard_forks, retain_verified_set }
+	}
+
+	/// Retain the authenticated voters and set ID for importing each completed
+	/// warp target, including chains that correct their historical starting set ID.
+	pub fn with_verified_state_import(mut self) -> Self {
+		self.retain_verified_set = true;
+		self
 	}
 }
 
@@ -527,7 +536,7 @@ where
 			.ok_or_else(|| "Empty proof".to_string())?;
 		let (next_set_id, next_authorities) =
 			proof.verify(set_id, authorities, &self.hard_forks).map_err(Box::new)?;
-		if proof.is_finished && self.hard_forks.authority_set_checkpoints().is_some() {
+		if proof.is_finished && self.retain_verified_set {
 			self.authority_set.set_warp_sync_authority_set(
 				last_header.hash(),
 				next_set_id,
@@ -831,6 +840,30 @@ mod tests {
 			shared_authority_set.warp_sync_authority_set(&header.hash()),
 			Some((set_id, authorities)),
 		);
+	}
+
+	#[test]
+	fn corrected_starting_id_can_retain_verified_voters_for_state_import() {
+		let chain = test_chain();
+		let hard_forks = HardForks::new_initial_set_id(0);
+		let proof = WarpSyncProof::generate(
+			&*chain.backend,
+			chain.genesis_hash,
+			&chain.authority_set_changes(),
+			&hard_forks,
+		)
+		.unwrap();
+		let shared: SharedAuthoritySet<BlockHash, u64> =
+			AuthoritySet::genesis(chain.genesis_authorities.clone()).unwrap().into();
+		let provider = NetworkProvider::new(chain.backend, shared.clone(), hard_forks)
+			.with_verified_state_import();
+		let VerificationResult::Complete(id, voters, header) = provider
+			.verify(&EncodedProof(proof.encode()), 0, chain.genesis_authorities)
+			.unwrap()
+		else {
+			panic!("expected a complete warp proof")
+		};
+		assert_eq!(shared.warp_sync_authority_set(&header.hash()), Some((id, voters)));
 	}
 
 	#[test]

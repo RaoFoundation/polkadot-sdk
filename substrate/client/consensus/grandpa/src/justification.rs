@@ -123,7 +123,7 @@ impl<Block: BlockT> GrandpaJustification<Block> {
 
 	/// Encode for wire and DB persistence, preserving raw 32-byte legacy IDs and 64-byte
 	/// legacy signatures while pre-PQ so v498 peers and older binaries decode identically.
-	pub(crate) fn encode_with_legacy(&self) -> Vec<u8> {
+	pub fn encode_with_legacy(&self) -> Vec<u8> {
 		#[derive(Encode)]
 		struct LegacySignedPrecommit<'a, Header: HeaderT> {
 			precommit: &'a crate::Precommit<Header>,

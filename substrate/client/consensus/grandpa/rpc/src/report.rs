@@ -22,7 +22,7 @@ use std::{
 	ops::Add,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use sc_consensus_grandpa::{report, AuthorityId, SharedAuthoritySet, SharedVoterState};
 
@@ -57,10 +57,19 @@ impl ReportVoterState for SharedVoterState {
 	}
 }
 
+// RPC clients identify classical voters by SS58. PQ voters use their tagged public key.
+fn serialize_missing<S: Serializer>(
+	voters: &BTreeSet<AuthorityId>,
+	serializer: S,
+) -> Result<S::Ok, S::Error> {
+	serializer.collect_seq(voters.iter().map(ToString::to_string))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Prevotes {
 	current_weight: u32,
+	#[serde(serialize_with = "serialize_missing")]
 	missing: BTreeSet<AuthorityId>,
 }
 
@@ -68,6 +77,7 @@ struct Prevotes {
 #[serde(rename_all = "camelCase")]
 struct Precommits {
 	current_weight: u32,
+	#[serde(serialize_with = "serialize_missing")]
 	missing: BTreeSet<AuthorityId>,
 }
 

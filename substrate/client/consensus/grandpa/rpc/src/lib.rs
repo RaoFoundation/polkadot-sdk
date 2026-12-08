@@ -390,8 +390,17 @@ mod tests {
 		// Inspect what we received
 		let (recv_justification, recv_sub_id): (sp_core::Bytes, SubscriptionId) =
 			sub.next().await.unwrap().unwrap();
-		let recv_justification: GrandpaJustification<Block> =
-			Decode::decode(&mut &recv_justification[..]).unwrap();
+		// A legacy consumer gets exactly the same bytes as a stored finality proof.
+		type LegacyCommit = finality_grandpa::Commit<H256, u64, [u8; 64], [u8; 32]>;
+		let (round, commit, ancestry) = <(u64, LegacyCommit, Vec<Header>) as codec::DecodeAll>::decode_all(
+			&mut &recv_justification[..],
+		).unwrap();
+		assert_eq!(round, justification.justification.round);
+		assert_eq!(commit.target_hash, justification.justification.commit.target_hash);
+		assert_eq!(commit.precommits[0].id, Ed25519Keyring::Alice.public().0);
+		assert_eq!(ancestry, justification.justification.votes_ancestries);
+		let recv_justification =
+			GrandpaJustification::<Block>::decode_with_legacy(&recv_justification).unwrap();
 
 		assert_eq!(&recv_sub_id, sub.subscription_id());
 		assert_eq!(recv_justification, justification);
