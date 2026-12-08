@@ -1129,8 +1129,8 @@ async fn state_import_uses_warp_verified_authority_set() {
 	assert_eq!(voter_set_state.last_completed_round().base, (target_hash, 1));
 }
 
-// Rejecting a non-warp state snapshot with an active Grandpa::PendingChange must fail before
-// importing or finalizing the block so a subsequent retry still initializes the voter (#7).
+// An unresolved handoff must not be discarded during snapshot import, even with verified voters.
+// A later verified target with no pending handoff must still initialize the voter (#7).
 // PROTECTED_REGRESSION: changes require explicit human approval.
 #[tokio::test]
 async fn non_warp_snapshot_with_pending_change_rejects_before_finalizing() {
@@ -1148,12 +1148,11 @@ async fn non_warp_snapshot_with_pending_change_rejects_before_finalizing() {
 		.unwrap()
 		.map(|(key, value)| (key.0, value.0))
 		.collect();
-	let pending_change_key = [
-		sp_core::hashing::twox_128(b"Grandpa"),
-		sp_core::hashing::twox_128(b"PendingChange"),
-	]
-	.concat();
-	key_values.push((pending_change_key, vec![1u8]));
+	let pending_change_key =
+		[sp_core::hashing::twox_128(b"Grandpa"), sp_core::hashing::twox_128(b"PendingChange")]
+			.concat();
+	key_values
+		.push((pending_change_key, (1u64, 1u64, warp_authorities.clone(), Some(0u64)).encode()));
 	target_header.state_root =
 		<sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(
 			key_values.clone(),
@@ -1161,37 +1160,67 @@ async fn non_warp_snapshot_with_pending_change_rejects_before_finalizing() {
 		);
 	let target_hash = target_header.hash();
 
-	let make_import = || {
+	let make_import = |header: <Block as BlockT>::Header, entries: Vec<(Vec<u8>, Vec<u8>)>| {
 		let imported_state = ImportedState {
-			block: target_hash,
-			state: KeyValueStates::from([(Vec::new(), (key_values.clone(), Vec::new()))]),
+			block: header.hash(),
+			state: KeyValueStates::from([(Vec::new(), (entries, Vec::new()))]),
 		};
-		let mut import =
-			BlockImportParams::new(BlockOrigin::NetworkInitialSync, target_header.clone());
+		let mut import = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header);
 		import.state_action = StateAction::ApplyChanges(StorageChanges::Import(imported_state));
 		import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
 		import
 	};
 
-	let mut target = GrandpaTestNet::new(TestApi::new(runtime_authorities.clone()), 0, 1);
+	// Warp clients start without executing genesis, so the state database
+	// can import a later verified snapshot across the missing block range.
+	let mut target = GrandpaTestNet::new(TestApi::new(runtime_authorities.clone()), 0, 0);
+	target.add_full_peer_with_config(FullPeerConfig {
+		sync_mode: sc_network::config::SyncMode::Warp,
+		notifications_protocols: vec![grandpa_protocol_name::NAME.into()],
+		..Default::default()
+	});
 	let target_peer_client = target.peer(0).client().clone();
 	let target_client = target_peer_client.as_client();
 	let (block_import, _, link) = target.make_block_import(target_peer_client);
 	let authority_set = link.lock().as_ref().unwrap().shared_authority_set().clone();
 
 	// Non-warp snapshot import must fail before touching local block/finality state.
-	let err = block_import.import_block(make_import()).await.unwrap_err();
+	let err = block_import
+		.import_block(make_import(target_header.clone(), key_values.clone()))
+		.await
+		.unwrap_err();
 	assert!(err.to_string().contains("PendingChange"), "unexpected error: {err}");
 	assert_eq!(target_client.status(target_hash).unwrap(), sp_blockchain::BlockStatus::Unknown);
 	assert_eq!(target_client.info().finalized_number, 0);
 	assert_eq!(authority_set.inner().current(), (0, runtime_authorities.as_slice()));
 
-	// Retrying with a verified warp authority set must now import and initialize the new set.
-	authority_set.set_warp_sync_authority_set(target_hash, warp_set_id, warp_authorities.clone());
+	// Authenticating the current signers does not authenticate the pending handoff.
+	authority_set.set_warp_sync_authority_set(target_hash, 0, runtime_authorities.clone());
+	let err = block_import
+		.import_block(make_import(target_header, key_values))
+		.await
+		.unwrap_err();
+	assert!(err.to_string().contains("PendingChange"), "unexpected error: {err}");
+	assert_eq!(target_client.status(target_hash).unwrap(), sp_blockchain::BlockStatus::Unknown);
+	assert_eq!(target_client.info().finalized_number, 0);
+	assert_eq!(authority_set.inner().current(), (0, runtime_authorities.as_slice()));
+
+	// A fresh verified snapshot after enactment can initialize the recovered voters.
+	let later_hash = source.peer(0).push_blocks(1, false)[0];
+	let entries = source_client
+		.storage_pairs(later_hash, None, None)
+		.unwrap()
+		.map(|(key, value)| (key.0, value.0))
+		.collect();
+	let mut later_header = source_client.header(later_hash).unwrap().unwrap();
+	later_header.parent_hash = target_hash;
+	let later_hash = later_header.hash();
+	authority_set.set_warp_sync_authority_set(later_hash, warp_set_id, warp_authorities.clone());
 	assert_matches!(
-		block_import.import_block(make_import()).await.unwrap(),
+		block_import.import_block(make_import(later_header, entries)).await.unwrap(),
 		ImportResult::Imported(_)
 	);
+	assert_eq!(target_client.info().finalized_hash, later_hash);
 	assert_eq!(authority_set.inner().current(), (warp_set_id, warp_authorities.as_slice()));
 }
 
