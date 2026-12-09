@@ -1627,7 +1627,9 @@ impl<Block: BlockT> GossipValidator<Block> {
 	}
 
 	pub(super) fn set_pq_grandpa_from_set_id(&self, activation: PqGrandpaActivation) {
-		self.inner.write().pq_grandpa_from_set_id = activation;
+		let mut inner = self.inner.write();
+		inner.pq_grandpa_from_set_id =
+			PqGrandpaActivation::merge_monotonic(inner.pq_grandpa_from_set_id, activation);
 	}
 
 	/// Note that we've imported a commit finalizing a given block.
@@ -1670,8 +1672,33 @@ impl<Block: BlockT> GossipValidator<Block> {
 		let message_name;
 
 		let action = {
-			let activation = self.inner.read().pq_grandpa_from_set_id;
-			match GossipMessage::<Block>::decode_wire(data, activation) {
+			let (activation, current_set_id) = {
+				let inner = self.inner.read();
+				(inner.pq_grandpa_from_set_id, inner.local_view.as_ref().map(|v| v.set_id))
+			};
+			let decoded = GossipMessage::<Block>::decode_wire(data, activation).or_else(|err| {
+				// Once PQ is active, in-flight tagged packets from a preceding PQ set (for
+				// instance on a node that warp-synced directly onto a later PQ set) must
+				// still decode so past-set validation handles them via `cost_past_rejection`
+				// instead of applying the per-byte `MALFORMED_MESSAGE` penalty.
+				if matches!(activation, PqGrandpaActivation::Legacy(Some(_))) {
+					if let (Some(current_set_id), Ok(msg)) =
+						(current_set_id, GossipMessage::<Block>::decode_all(&mut &data[..]))
+					{
+						let msg_set_id = match &msg {
+							GossipMessage::Vote(m) => Some(m.set_id),
+							GossipMessage::Commit(m) => Some(m.set_id),
+							GossipMessage::CatchUp(m) => Some(m.set_id),
+							_ => None,
+						};
+						if msg_set_id.is_some_and(|set_id| set_id < current_set_id) {
+							return Ok(msg);
+						}
+					}
+				}
+				Err(err)
+			});
+			match decoded {
 				Ok(GossipMessage::Vote(ref message)) => {
 					message_name = Some("vote");
 					self.inner.write().validate_round_message(who, message)

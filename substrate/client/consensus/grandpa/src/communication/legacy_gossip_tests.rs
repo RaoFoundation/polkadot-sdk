@@ -266,3 +266,123 @@ fn legacy_live_vote_roundtrips_with_colliding_id_and_reserved_sig_prefix() {
 	assert!(GossipMessage::<Block>::decode_with_legacy(&raw, PqGrandpaActivation::Legacy(Some(0)))
 		.is_err());
 }
+
+#[test]
+fn pq_to_pq_rotation_preserves_activation_boundary_for_in_flight_messages() {
+	use crate::{
+		authorities::{AuthoritySet, SharedAuthoritySet},
+		communication::gossip::GossipValidator,
+		environment::VoterSetState,
+		Config,
+	};
+	use sp_consensus_grandpa::AuthoritySignature;
+	use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature};
+
+	let pq_seed5 = [0x51u8; 32];
+	let pq_id5 = AuthorityId::new(
+		ConsensusSchemeId::MlDsa44,
+		ConsensusSchemeId::MlDsa44.public_from_seed(&pq_seed5).unwrap(),
+	)
+	.unwrap();
+	let pq_seed6 = [0x52u8; 32];
+	let pq_id6 = AuthorityId::new(
+		ConsensusSchemeId::MlDsa65,
+		ConsensusSchemeId::MlDsa65.public_from_seed(&pq_seed6).unwrap(),
+	)
+	.unwrap();
+
+	// 1. SharedAuthoritySet keeps the earliest PQ activation set ID (5) across a 5 -> 6 rotation.
+	let set5 = AuthoritySet::<H256, u64>::new(
+		vec![(pq_id5.clone(), 1)],
+		5,
+		fork_tree::ForkTree::new(),
+		Vec::new(),
+		crate::AuthoritySetChanges::empty(),
+	)
+	.unwrap();
+	let shared: SharedAuthoritySet<H256, u64> = set5.into();
+	assert_eq!(shared.pq_grandpa_from_set_id(), PqGrandpaActivation::Legacy(Some(5)));
+	shared.set_pq_grandpa_from_set_id(PqGrandpaActivation::Legacy(Some(6)));
+	assert_eq!(shared.pq_grandpa_from_set_id(), PqGrandpaActivation::Legacy(Some(5)));
+
+	// 2. Build a tagged PQ Vote from the preceding PQ set 5.
+	let msg = crate::Message::<Header>::Precommit(crate::Precommit::<Header>::new(
+		H256::from([5; 32]),
+		55,
+	));
+	let sig_bytes = ConsensusSchemeId::MlDsa44
+		.sign(&pq_seed5, b"vote", subtensor_pq_consensus::GRANDPA_CONTEXT, None)
+		.unwrap();
+	let vote5 = GossipMessage::<Block>::Vote(crate::communication::gossip::VoteMessage {
+		message: finality_grandpa::SignedMessage {
+			message: msg,
+			signature: AuthoritySignature::Ml(
+				PqAuthoritySignature::new(ConsensusSchemeId::MlDsa44, sig_bytes).unwrap(),
+			),
+			id: pq_id5,
+		},
+		round: Round(1),
+		set_id: SetId(5),
+	});
+	let wire5 = vote5.encode();
+
+	let config = Config {
+		gossip_duration: std::time::Duration::from_millis(333),
+		justification_generation_period: 1,
+		keystore: None,
+		name: None,
+		local_role: sc_network::config::Role::Authority,
+		observer_enabled: false,
+		telemetry: None,
+		protocol_name: "/grandpa/test".into(),
+	};
+	let set_state = crate::environment::SharedVoterSetState::from(VoterSetState::<Block>::live(
+		6,
+		&AuthoritySet::genesis(vec![(pq_id6.clone(), 1)]).unwrap(),
+		(H256::zero(), 0),
+	));
+	let (validator, _reports) = GossipValidator::<Block>::new(config, set_state, None, None);
+	validator.note_set(SetId(5), vec![pq_id6.clone()], |_, _| {});
+	validator.set_pq_grandpa_from_set_id(PqGrandpaActivation::Legacy(Some(5)));
+	// Rotate to set 6 (also PQ): validator must preserve boundary 5 and not penalize set 5 wire bytes.
+	validator.note_set(SetId(6), vec![pq_id6.clone()], |_, _| {});
+	validator.set_pq_grandpa_from_set_id(PqGrandpaActivation::Legacy(Some(6)));
+
+	let peer = sc_network_types::PeerId::random();
+	let (action, _, _) = validator.do_validate(&peer, &wire5);
+	match action {
+		crate::communication::gossip::Action::Discard(cost) => {
+			assert_eq!(cost, crate::communication::cost::PAST_REJECTION);
+		},
+		other => panic!("expected clean PAST_REJECTION Discard, got {other:?}"),
+	}
+
+	// 3. Even a freshly warp-synced node initialized directly at PQ set 6 (activation = Some(6))
+	//    must not penalize an in-flight tagged packet from preceding PQ set 5 as malformed.
+	let config2 = Config {
+		gossip_duration: std::time::Duration::from_millis(333),
+		justification_generation_period: 1,
+		keystore: None,
+		name: None,
+		local_role: sc_network::config::Role::Authority,
+		observer_enabled: false,
+		telemetry: None,
+		protocol_name: "/grandpa/test".into(),
+	};
+	let set_state2 = crate::environment::SharedVoterSetState::from(VoterSetState::<Block>::live(
+		6,
+		&AuthoritySet::genesis(vec![(pq_id6.clone(), 1)]).unwrap(),
+		(H256::zero(), 0),
+	));
+	let (fresh_validator, _reports) =
+		GossipValidator::<Block>::new(config2, set_state2, None, None);
+	fresh_validator.note_set(SetId(6), vec![pq_id6], |_, _| {});
+	fresh_validator.set_pq_grandpa_from_set_id(PqGrandpaActivation::Legacy(Some(6)));
+	let (action2, _, _) = fresh_validator.do_validate(&peer, &wire5);
+	match action2 {
+		crate::communication::gossip::Action::Discard(cost) => {
+			assert_eq!(cost, crate::communication::cost::PAST_REJECTION);
+		},
+		other => panic!("expected clean PAST_REJECTION Discard for warp-synced node, got {other:?}"),
+	}
+}

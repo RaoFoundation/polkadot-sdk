@@ -90,6 +90,9 @@ pub(crate) struct ExtraRequests<B: BlockT> {
 	failed_requests: HashMap<ExtraRequest<B>, Vec<(PeerId, Instant)>>,
 	/// successful requests
 	importing_requests: HashSet<ExtraRequest<B>>,
+	/// requests for already-finalized historical blocks (e.g. recovered missing boundary
+	/// justifications) that must survive advancing finality until the proof is stored.
+	historical_requests: HashSet<ExtraRequest<B>>,
 	/// the name of this type of extra request (useful for logging.)
 	request_type_name: &'static str,
 	metrics: Option<Metrics>,
@@ -107,6 +110,7 @@ impl<B: BlockT> ExtraRequests<B> {
 			active_requests: HashMap::new(),
 			failed_requests: HashMap::new(),
 			importing_requests: HashSet::new(),
+			historical_requests: HashSet::new(),
 			request_type_name,
 			metrics: metrics_registry.and_then(|registry| {
 				Metrics::register(registry)
@@ -127,6 +131,7 @@ impl<B: BlockT> ExtraRequests<B> {
 		self.pending_requests.clear();
 		self.active_requests.clear();
 		self.failed_requests.clear();
+		self.historical_requests.clear();
 
 		if let Some(metrics) = &self.metrics {
 			metrics.pending.set(0);
@@ -163,6 +168,22 @@ impl<B: BlockT> ExtraRequests<B> {
 				debug!(target: LOG_TARGET, "Failed to insert request {:?} into tree: {}", request, err);
 			},
 			_ => (),
+		}
+	}
+
+	/// Queue a request for an already-finalized historical block whose justification is
+	/// missing locally. Unlike unfinalized fork-tree requests, these stay pending across
+	/// advancing finality until the justification is successfully imported.
+	pub(crate) fn schedule_historical(&mut self, request: ExtraRequest<B>) {
+		if self.historical_requests.insert(request) &&
+			!self.importing_requests.contains(&request) &&
+			!self.active_requests.values().any(|active| active == &request) &&
+			!self.pending_requests.contains(&request)
+		{
+			self.pending_requests.push_back(request);
+			if let Some(metrics) = &self.metrics {
+				metrics.pending.inc();
+			}
 		}
 	}
 
@@ -259,10 +280,14 @@ impl<B: BlockT> ExtraRequests<B> {
 		}
 
 		let roots = self.tree.roots().collect::<HashSet<_>>();
+		let historical = &self.historical_requests;
 
-		self.pending_requests.retain(|(h, n)| roots.contains(&(h, n, &())));
-		self.active_requests.retain(|_, (h, n)| roots.contains(&(h, n, &())));
-		self.failed_requests.retain(|(h, n), _| roots.contains(&(h, n, &())));
+		self.pending_requests
+			.retain(|(h, n)| roots.contains(&(h, n, &())) || historical.contains(&(*h, *n)));
+		self.active_requests
+			.retain(|_, (h, n)| roots.contains(&(h, n, &())) || historical.contains(&(*h, *n)));
+		self.failed_requests
+			.retain(|(h, n), _| roots.contains(&(h, n, &())) || historical.contains(&(*h, *n)));
 		if let Some(metrics) = &self.metrics {
 			metrics.pending.set(self.pending_requests.len().try_into().unwrap_or(u64::MAX));
 			metrics.active.set(self.active_requests.len().try_into().unwrap_or(u64::MAX));
@@ -288,6 +313,28 @@ impl<B: BlockT> ExtraRequests<B> {
 			metrics.importing.dec();
 		}
 
+		if self.historical_requests.contains(&request) {
+			match result {
+				Ok(_) => {
+					self.historical_requests.remove(&request);
+					self.failed_requests.remove(&request);
+					if let Some(metrics) = &self.metrics {
+						metrics
+							.failed
+							.set(self.failed_requests.len().try_into().unwrap_or(u64::MAX));
+					}
+				},
+				Err(_) =>
+					if reschedule_on_failure {
+						self.pending_requests.push_front(request);
+						if let Some(metrics) = &self.metrics {
+							metrics.pending.inc();
+						}
+					},
+			}
+			return true
+		}
+
 		let (finalized_hash, finalized_number) = match result {
 			Ok(req) => (req.0, req.1),
 			Err(_) => {
@@ -309,13 +356,14 @@ impl<B: BlockT> ExtraRequests<B> {
 			return true
 		}
 
-		self.failed_requests.clear();
-		self.active_requests.clear();
-		self.pending_requests.clear();
+		let historical = &self.historical_requests;
+		self.failed_requests.retain(|req, _| historical.contains(req));
+		self.active_requests.retain(|_, req| historical.contains(req));
+		self.pending_requests.retain(|req| historical.contains(req));
 		self.pending_requests.extend(self.tree.roots().map(|(&h, &n, _)| (h, n)));
 		if let Some(metrics) = &self.metrics {
-			metrics.failed.set(0);
-			metrics.active.set(0);
+			metrics.failed.set(self.failed_requests.len().try_into().unwrap_or(u64::MAX));
+			metrics.active.set(self.active_requests.len().try_into().unwrap_or(u64::MAX));
 			metrics.pending.set(self.pending_requests.len().try_into().unwrap_or(u64::MAX));
 		}
 		self.best_seen_finalized_number = finalized_number;
@@ -627,6 +675,52 @@ mod tests {
 		finality_proofs.importing_requests.insert((hash4, 5));
 		finality_proofs.on_block_finalized(&hash5, 5, is_descendent_of).unwrap();
 		assert_eq!(finality_proofs.tree.roots().count(), 0);
+	}
+
+	#[test]
+	fn historical_request_survives_advancing_finality_until_imported() {
+		let mut requests = ExtraRequests::<Block>::new("test", None);
+		let hash5 = Hash::repeat_byte(5);
+		let hash6 = Hash::repeat_byte(6);
+		let hash7 = Hash::repeat_byte(7);
+		let is_descendent_of = |base: &Hash, block: &Hash| Ok(block[0] > base[0]);
+
+		requests.schedule_historical((hash5, 5));
+		assert_eq!(requests.pending_requests().collect::<Vec<_>>(), vec![&(hash5, 5)]);
+
+		// Advancing finality past block #5 must NOT prune the historical justification request.
+		requests.on_block_finalized(&hash6, 6, is_descendent_of).unwrap();
+		requests.on_block_finalized(&hash7, 7, is_descendent_of).unwrap();
+		assert_eq!(requests.pending_requests().collect::<Vec<_>>(), vec![&(hash5, 5)]);
+
+		// Peer serves the justification; import failure reschedules, import success clears it.
+		let peer = PeerId::random();
+		let mut peers = HashMap::new();
+		peers.insert(
+			peer,
+			PeerSync {
+				peer_id: peer,
+				common_number: 7,
+				best_hash: hash7,
+				best_number: 7,
+				state: PeerSyncState::Available,
+			},
+		);
+		assert_eq!(requests.matcher().next(&peers), Some((peer, (hash5, 5))));
+		// Advancing finality while the historical request is active must also preserve it.
+		let hash8 = Hash::repeat_byte(8);
+		requests.on_block_finalized(&hash8, 8, is_descendent_of).unwrap();
+		assert_eq!(requests.active_requests().count(), 1);
+
+		assert!(requests.on_response(peer, Some(vec![1u8])).is_some());
+		assert!(requests.try_finalize_root((hash5, 5), Err::<_, ()>(()), true));
+		assert_eq!(requests.pending_requests().collect::<Vec<_>>(), vec![&(hash5, 5)]);
+
+		assert_eq!(requests.matcher().next(&peers), Some((peer, (hash5, 5))));
+		assert!(requests.on_response(peer, Some(vec![2u8])).is_some());
+		assert!(requests.try_finalize_root((hash5, 5), Ok::<_, ()>((hash5, 5)), true));
+		assert_eq!(requests.pending_requests().count(), 0);
+		assert_eq!(requests.active_requests().count(), 0);
 	}
 
 	// Some Arbitrary instances to allow easy construction of random peer sets:

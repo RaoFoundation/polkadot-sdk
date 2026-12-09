@@ -4539,3 +4539,184 @@ async fn recovered_finalized_handoff_backfills_missing_justification_for_finalit
 	let provider = FinalityProofProvider::new(peer.as_backend(), Some(shared_set));
 	assert!(provider.prove_finality(1).unwrap().is_some());
 }
+
+// PROTECTED_REGRESSION: a warp-synced classical database (empty AuthoritySetChanges and
+// a normal warp-sync header gap below the finalized snapshot) must reopen cleanly without
+// returning UnknownBlock during startup PQ recovery; changes require explicit human approval.
+#[tokio::test]
+async fn warp_synced_classical_database_reopens_across_header_gap() {
+	use crate::aux_schema;
+	use codec::Encode;
+	use sp_blockchain::HeaderBackend;
+	use sp_runtime::traits::Header as _;
+
+	struct GapClient<C> {
+		inner: Arc<C>,
+		missing_number: u64,
+	}
+
+	impl<C: HeaderBackend<Block>> HeaderBackend<Block> for GapClient<C> {
+		fn header(&self, hash: Hash) -> sp_blockchain::Result<Option<<Block as BlockT>::Header>> {
+			let header = self.inner.header(hash)?;
+			if header.as_ref().is_some_and(|h| *h.number() == self.missing_number) {
+				return Ok(None);
+			}
+			Ok(header)
+		}
+		fn info(&self) -> sp_blockchain::Info<Block> {
+			self.inner.info()
+		}
+		fn status(&self, hash: Hash) -> sp_blockchain::Result<sp_blockchain::BlockStatus> {
+			self.inner.status(hash)
+		}
+		fn number(&self, hash: Hash) -> sp_blockchain::Result<Option<u64>> {
+			self.inner.number(hash)
+		}
+		fn hash(&self, number: u64) -> sp_blockchain::Result<Option<Hash>> {
+			if number == self.missing_number {
+				return Ok(None);
+			}
+			self.inner.hash(number)
+		}
+	}
+
+	impl<C: HeaderMetadata<Block, Error = ClientError>> HeaderMetadata<Block> for GapClient<C> {
+		type Error = ClientError;
+		fn header_metadata(
+			&self,
+			hash: Hash,
+		) -> Result<sp_blockchain::CachedHeaderMetadata<Block>, Self::Error> {
+			self.inner.header_metadata(hash)
+		}
+		fn insert_header_metadata(
+			&self,
+			hash: Hash,
+			header_metadata: sp_blockchain::CachedHeaderMetadata<Block>,
+		) {
+			self.inner.insert_header_metadata(hash, header_metadata)
+		}
+		fn remove_header_metadata(&self, hash: Hash) {
+			self.inner.remove_header_metadata(hash)
+		}
+	}
+
+	impl<C: AuxStore> AuxStore for GapClient<C> {
+		fn insert_aux<
+			'a,
+			'b: 'a,
+			'c: 'a,
+			I: IntoIterator<Item = &'a (&'c [u8], &'c [u8])>,
+			D: IntoIterator<Item = &'a &'b [u8]>,
+		>(
+			&self,
+			insert: I,
+			delete: D,
+		) -> sp_blockchain::Result<()> {
+			self.inner.insert_aux(insert, delete)
+		}
+		fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+			self.inner.get_aux(key)
+		}
+	}
+
+	impl<B: sc_client_api::backend::Backend<Block>, C: Finalizer<Block, B>> Finalizer<Block, B>
+		for GapClient<C>
+	{
+		fn apply_finality(
+			&self,
+			import_op: &mut sc_client_api::ClientImportOperation<Block, B>,
+			block: Hash,
+			justification: Option<sp_runtime::Justification>,
+			notify: bool,
+		) -> sp_blockchain::Result<()> {
+			self.inner.apply_finality(import_op, block, justification, notify)
+		}
+		fn finalize_block(
+			&self,
+			block: Hash,
+			justification: Option<sp_runtime::Justification>,
+			notify: bool,
+		) -> sp_blockchain::Result<()> {
+			self.inner.finalize_block(block, justification, notify)
+		}
+	}
+
+	impl<C: sp_api::ProvideRuntimeApi<Block>> sp_api::ProvideRuntimeApi<Block> for GapClient<C> {
+		type Api = C::Api;
+		fn runtime_api(&self) -> sp_api::ApiRef<'_, Self::Api> {
+			self.inner.runtime_api()
+		}
+	}
+
+	let mut net = GrandpaTestNet::new(
+		TestApi::new(vec![(Ed25519Keyring::Alice.public().into(), 1)]),
+		1,
+		0,
+	);
+	let peer = net.peer(0).client().clone();
+	let client = peer.as_client();
+	let select_chain = sc_consensus::LongestChain::new(peer.as_backend());
+
+	// Import and finalize blocks #1, #2, #3 (classical roster, empty AuthoritySetChanges).
+	let mut last_hash = client.info().genesis_hash;
+	let mut h2 = last_hash;
+	for n in 1u64..=3 {
+		let block = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(last_hash)
+			.fetch_parent_block_number(&*client)
+			.unwrap()
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		last_hash = block.header.hash();
+		if n == 2 {
+			h2 = last_hash;
+		}
+		let mut params = BlockImportParams::new(BlockOrigin::File, block.header);
+		params.body = Some(block.extrinsics);
+		params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		(&*client).import_block(params).await.unwrap();
+		client.finalize_block(last_hash, None, true).unwrap();
+	}
+
+	// Simulate warp-sync header gap at block #1 (below finalized snapshot #2 and tip #3).
+	let gap_client = GapClient { inner: client.clone(), missing_number: 1 };
+	let auths: AuthorityList = vec![(Ed25519Keyring::Alice.public().into(), 1)];
+	let make_persistent = || {
+		let set = AuthoritySet::<Hash, u64>::new(
+			auths.clone(),
+			3,
+			fork_tree::ForkTree::new(),
+			Vec::new(),
+			AuthoritySetChanges::empty(),
+		)
+		.unwrap();
+		let state = crate::environment::VoterSetState::live(3, &set, (last_hash, 3));
+		aux_schema::PersistentData { authority_set: set.into(), set_state: state.into() }
+	};
+
+	// Case A: Persisted PQ_WARP_FLOOR_KEY at snapshot #2 stops scan cleanly before gap #1.
+	let floor_encoded = (h2, 2u64).encode();
+	client.insert_aux(&[(crate::PQ_WARP_FLOOR_KEY, floor_encoded.as_slice())], &[]).unwrap();
+	let mut persistent_a = make_persistent();
+	crate::recover_missed_pq_changes::<Block, _, _, _>(
+		&gap_client,
+		&select_chain,
+		&[],
+		&mut persistent_a,
+	)
+	.expect("reopen with persisted warp floor must succeed");
+
+	// Case B: Legacy warp-synced DB without PQ_WARP_FLOOR_KEY also stops cleanly at gap #1.
+	client.insert_aux(&[], &[crate::PQ_WARP_FLOOR_KEY, crate::PQ_SCAN_KEY]).unwrap();
+	let mut persistent_b = make_persistent();
+	crate::recover_missed_pq_changes::<Block, _, _, _>(
+		&gap_client,
+		&select_chain,
+		&[],
+		&mut persistent_b,
+	)
+	.expect("reopen without warp floor must still stop cleanly at header gap");
+}

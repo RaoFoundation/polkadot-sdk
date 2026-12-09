@@ -722,6 +722,7 @@ where
 			"Cannot import an unknown GRANDPA snapshot without an authority set verified for its target hash".into()
 		))?;
 		let (authority_set, new_set) = new_authority_set(set_id, authorities)?;
+		let activation = authority_set.effective_pq_activation();
 		crate::aux_schema::update_authority_set::<Block, _, _>(
 			&authority_set,
 			Some(&new_set),
@@ -731,13 +732,22 @@ where
 					.extend(insert.iter().map(|(key, value)| (key.to_vec(), Some(value.to_vec()))));
 			},
 		);
+		// Persist the verified warp-sync snapshot as the recovery floor so reopening
+		// this database never walks backward into a normal warp-sync header gap.
+		block
+			.auxiliary
+			.push((crate::PQ_WARP_FLOOR_KEY.to_vec(), Some((hash, number).encode())));
+		block.auxiliary.push((
+			crate::PQ_ACTIVATION_SET_ID_KEY.to_vec(),
+			activation.value().map(|id| id.encode()),
+		));
 		block.finalized = true;
 		let import_result = (&*self.inner).import_block(block).await;
 		match import_result {
 			Ok(ImportResult::Imported(aux)) => {
 				self.authority_set_hard_forks.lock().clear();
 				*self.authority_set.inner_locked() = authority_set;
-				self.authority_set.sync_pq_grandpa_activation();
+				self.authority_set.reset_pq_grandpa_from_set_id(activation);
 				self.authority_set.clear_warp_sync_authority_set();
 				let _ = self
 					.send_voter_commands
@@ -869,6 +879,11 @@ where
 		match applied_changes {
 			AppliedChanges::Forced(new) => {
 				self.authority_set.sync_pq_grandpa_activation();
+				if let crate::authorities::PqGrandpaActivation::Legacy(Some(set_id)) =
+					self.authority_set.inner().effective_pq_activation()
+				{
+					crate::persist_pq_activation_set_id(&*self.inner, set_id);
+				}
 				// NOTE: when we do a force change we are "discrediting" the old set so we
 				// ignore any justifications from them. this block may contain a justification
 				// which should be checked and imported below against the new authority

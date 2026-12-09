@@ -558,6 +558,15 @@ where
 
 	fn request_justification(&mut self, hash: &B::Hash, number: NumberFor<B>) {
 		let client = &self.client;
+		if number <= client.info().finalized_number {
+			// Already-finalized blocks missing a stored justification (for example,
+			// recovered ordinary PQ handoff boundaries) must stay queued across
+			// advancing finality until the missing certificate is imported.
+			if client.justifications(*hash).ok().flatten().is_none() {
+				self.extra_justifications.schedule_historical((*hash, number));
+			}
+			return
+		}
 		self.extra_justifications
 			.schedule((*hash, number), |base, block| is_descendent_of(&**client, base, block))
 	}

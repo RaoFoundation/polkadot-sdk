@@ -56,7 +56,7 @@
 
 #![warn(missing_docs)]
 
-use codec::DecodeAll;
+use codec::{DecodeAll, Encode};
 use futures::{prelude::*, StreamExt};
 use log::{debug, error, info};
 use parking_lot::RwLock;
@@ -604,6 +604,23 @@ where
 		&authority_set_hard_forks,
 		&mut persistent_data,
 	)?;
+	// Restore and maintain the earliest observed PQ activation set ID across restarts so
+	// PQ-to-PQ rotations do not advance the wire codec boundary past the preceding PQ set.
+	if let authorities::PqGrandpaActivation::Legacy(Some(current_pq_set_id)) =
+		persistent_data.authority_set.inner().effective_pq_activation()
+	{
+		let stored: Option<SetId> = aux_schema::load_decode(&*client, PQ_ACTIVATION_SET_ID_KEY)?;
+		let activation_set_id = stored.map_or(current_pq_set_id, |s| s.min(current_pq_set_id));
+		if stored != Some(activation_set_id) {
+			let encoded = activation_set_id.encode();
+			client.insert_aux(&[(PQ_ACTIVATION_SET_ID_KEY, encoded.as_slice())], &[])?;
+		}
+		persistent_data
+			.authority_set
+			.set_pq_grandpa_from_set_id(authorities::PqGrandpaActivation::Legacy(Some(
+				activation_set_id,
+			)));
+	}
 
 	let (voter_commands_tx, voter_commands_rx) =
 		tracing_unbounded("mpsc_grandpa_voter_command", 100_000);
@@ -658,7 +675,18 @@ where
 }
 
 const PQ_SCAN_KEY: &[u8] = b"grandpa_pq_recovery_frontier_v1";
+pub(crate) const PQ_WARP_FLOOR_KEY: &[u8] = b"grandpa_pq_warp_floor_v1";
+pub(crate) const PQ_ACTIVATION_SET_ID_KEY: &[u8] = b"grandpa_pq_activation_set_id_v1";
 pub(crate) const PQ_MISSING_JUSTIFICATIONS_KEY: &[u8] = b"grandpa_pq_missing_justifications_v1";
+
+pub(crate) fn persist_pq_activation_set_id<A: AuxStore>(aux: &A, set_id: SetId) {
+	let effective = aux_schema::load_decode::<_, SetId>(aux, PQ_ACTIVATION_SET_ID_KEY)
+		.ok()
+		.flatten()
+		.map_or(set_id, |stored| stored.min(set_id));
+	let encoded = effective.encode();
+	let _ = aux.insert_aux(&[(PQ_ACTIVATION_SET_ID_KEY, encoded.as_slice())], &[]);
+}
 
 #[derive(Clone, Debug, codec::Encode, codec::Decode, PartialEq, Eq)]
 pub(crate) struct MissingFinalizedJustification<H, N> {
@@ -817,14 +845,31 @@ where
 	let mut signals = Vec::new();
 	let finalized_floor =
 		set.authority_set_changes.last_block().copied().unwrap_or_else(Zero::zero);
+	let warp_floor: Option<NumberFor<Block>> =
+		aux_schema::load_decode::<_, (Block::Hash, NumberFor<Block>)>(client, PQ_WARP_FLOOR_KEY)?
+			.and_then(|(floor_hash, floor_num)| {
+				(client.hash(floor_num).ok().flatten() == Some(floor_hash)).then_some(floor_num)
+			});
 	if !info.finalized_number.is_zero() {
 		let mut hash = info.finalized_hash;
 		while Some(hash) != finalized_stop_hash {
-			let header = client
-				.header(hash)?
-				.ok_or_else(|| ClientError::UnknownBlock(format!("{hash:?}")))?;
+			let Some(header) = client.header(hash)? else {
+				if hash == info.finalized_hash {
+					return Err(ClientError::UnknownBlock(format!("{hash:?}")));
+				}
+				// Reached a warp-sync header gap below the finalized tip; stop scanning
+				// older history rather than aborting startup or offline chain commands.
+				log::debug!(
+					target: LOG_TARGET,
+					"Stopping PQ GRANDPA recovery scan at missing historical parent header {hash:?}"
+				);
+				break
+			};
 			let number = *header.number();
-			if number.is_zero() || number < finalized_floor {
+			if number.is_zero() ||
+				number < finalized_floor ||
+				warp_floor.is_some_and(|floor| number <= floor)
+			{
 				break
 			}
 			// Pre-V501 blocks cannot emit PQ GRANDPA digests; stop early when state

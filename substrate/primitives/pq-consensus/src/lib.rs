@@ -20,6 +20,7 @@ use sp_core::crypto::Ss58Codec;
 use sp_core::crypto::{
 	ByteArray, CryptoType, CryptoTypeId, Derive, DeriveError, DeriveJunction, SecretStringError,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SLH_DSA_SHAKE_128S_SEED_LEN: usize = 48;
 pub const SLH_DSA_SHAKE_128S_PUBLIC_LEN: usize = 32;
@@ -72,7 +73,7 @@ macro_rules! ml_dsa_scheme {
 			const SEED_LEN: usize = 32;
 
 			fn public_from_seed(seed: &[u8]) -> Option<Vec<u8>> {
-				let seed = <[u8; 32]>::try_from(seed).ok()?;
+				let seed = Zeroizing::new(<[u8; 32]>::try_from(seed).ok()?);
 				Some(fips204::$module::KG::keygen_from_seed(&seed).0.into_bytes().to_vec())
 			}
 
@@ -82,7 +83,7 @@ macro_rules! ml_dsa_scheme {
 				context: &[u8],
 				randomness: Option<&mut dyn CryptoRngCore>,
 			) -> Option<Vec<u8>> {
-				let seed = <[u8; 32]>::try_from(seed).ok()?;
+				let seed = Zeroizing::new(<[u8; 32]>::try_from(seed).ok()?);
 				let (_, sk) = fips204::$module::KG::keygen_from_seed(&seed);
 				let signature = match randomness {
 					Some(mut rng) => sk.try_sign_with_rng(&mut rng, message, context),
@@ -604,16 +605,15 @@ pub fn slh_keygen(
 	(fips205::slh_dsa_shake_128s::PublicKey, fips205::slh_dsa_shake_128s::PrivateKey),
 	SecretStringError,
 > {
-	let seed = <[u8; 48]>::try_from(seed).map_err(|_| SecretStringError::InvalidSeedLength)?;
-	let (a, b, c) = {
-		let mut a = [0; 16];
-		let mut b = [0; 16];
-		let mut c = [0; 16];
-		a.copy_from_slice(seed.get(..16).ok_or(SecretStringError::InvalidSeedLength)?);
-		b.copy_from_slice(seed.get(16..32).ok_or(SecretStringError::InvalidSeedLength)?);
-		c.copy_from_slice(seed.get(32..48).ok_or(SecretStringError::InvalidSeedLength)?);
-		(a, b, c)
-	};
+	let seed = Zeroizing::new(
+		<[u8; 48]>::try_from(seed).map_err(|_| SecretStringError::InvalidSeedLength)?,
+	);
+	let mut a = Zeroizing::new([0u8; 16]);
+	let mut b = Zeroizing::new([0u8; 16]);
+	let mut c = Zeroizing::new([0u8; 16]);
+	a.copy_from_slice(seed.get(..16).ok_or(SecretStringError::InvalidSeedLength)?);
+	b.copy_from_slice(seed.get(16..32).ok_or(SecretStringError::InvalidSeedLength)?);
+	c.copy_from_slice(seed.get(32..48).ok_or(SecretStringError::InvalidSeedLength)?);
 	Ok(fips205::slh_dsa_shake_128s::KG::keygen_from_seed(&a, &b, &c))
 }
 
@@ -640,6 +640,11 @@ pub mod slh_dsa {
 
 	#[derive(Clone)]
 	pub struct Seed(pub [u8; 48]);
+	impl Drop for Seed {
+		fn drop(&mut self) {
+			self.0.zeroize();
+		}
+	}
 	impl Default for Seed {
 		fn default() -> Self {
 			Self([0; 48])
@@ -686,6 +691,11 @@ pub mod slh_dsa {
 	pub struct Pair {
 		seed: [u8; 48],
 		public: Public,
+	}
+	impl Drop for Pair {
+		fn drop(&mut self) {
+			self.seed.zeroize();
+		}
 	}
 
 	impl core::fmt::Debug for Public {
@@ -804,6 +814,7 @@ pub mod slh_dsa {
 			password: Option<&str>,
 		) -> Result<(Self, Self::Seed), SecretStringError> {
 			let (_, seed) = sp_core::sr25519::Pair::from_phrase(phrase, password)?;
+			let seed = Zeroizing::new(seed);
 			let derived = Seed(derive_seed(&seed));
 			Ok((Self::from_seed(&derived), derived))
 		}
@@ -812,20 +823,23 @@ pub mod slh_dsa {
 			path: Iter,
 			seed: Option<Self::Seed>,
 		) -> Result<(Self, Option<Self::Seed>), DeriveError> {
-			let mut seed = seed.map_or(self.seed, |seed| seed.0);
+			let mut seed = Zeroizing::new(seed.map_or(self.seed, |seed| seed.0));
 			for junction in path {
 				if junction.is_soft() {
 					return Err(DeriveError::SoftKeyInPath);
 				}
-				seed = derive_seed(&derive_junction_seed(&seed, &junction.unwrap_inner()));
+				let next = Zeroizing::new(derive_junction_seed(&seed, &junction.unwrap_inner()));
+				*seed = derive_seed(&next);
 			}
-			Ok((Self::from_seed(&Seed(seed)), Some(Seed(seed))))
+			let out = Seed(*seed);
+			Ok((Self::from_seed(&out), Some(out)))
 		}
 		fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
-			let seed =
-				<[u8; 48]>::try_from(seed).map_err(|_| SecretStringError::InvalidSeedLength)?;
-			let public = Public(slh_keygen(&seed)?.0.into_bytes());
-			Ok(Self { seed, public })
+			let seed = Zeroizing::new(
+				<[u8; 48]>::try_from(seed).map_err(|_| SecretStringError::InvalidSeedLength)?,
+			);
+			let public = Public(slh_keygen(&*seed)?.0.into_bytes());
+			Ok(Self { seed: *seed, public })
 		}
 		#[cfg(any(feature = "std", feature = "full_crypto"))]
 		fn sign(&self, message: &[u8]) -> Signature {

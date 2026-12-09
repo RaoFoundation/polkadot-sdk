@@ -25416,6 +25416,7 @@ dependencies = [
  "sp-crypto-hashing 0.1.0",
  "sp-runtime 42.0.0",
  "sp-std 14.0.0",
+ "zeroize",
 ]
 
 [[package]]

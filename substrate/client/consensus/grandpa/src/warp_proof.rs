@@ -424,6 +424,8 @@ where
 	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
 	hard_forks: HardForks<Block>,
 	retain_verified_set: bool,
+	required_checkpoint: Option<(Block::Hash, NumberFor<Block>)>,
+	checkpoint_continuation: parking_lot::Mutex<Option<(SetId, AuthorityList)>>,
 }
 
 /// Contains the data needed to verify a warp sync proof for hard forks
@@ -496,7 +498,32 @@ where
 		hard_forks: HardForks<Block>,
 	) -> Self {
 		let retain_verified_set = hard_forks.authority_set_checkpoints().is_some();
-		NetworkProvider { backend, authority_set, hard_forks, retain_verified_set }
+		// Any configured PQ recovery checkpoint establishes a post-quantum trust root
+		// that warp sync must authenticate before accepting a target chain.
+		let required_checkpoint = hard_forks.authority_set_checkpoints().and_then(|checkpoints| {
+			checkpoints
+				.iter()
+				.filter(|(_, (_, authorities))| {
+					authorities.iter().any(|(id, _)| id.scheme().is_some())
+				})
+				.max_by_key(|((_, number), _)| *number)
+				.map(|((hash, number), _)| (*hash, *number))
+		});
+		NetworkProvider {
+			backend,
+			authority_set,
+			hard_forks,
+			retain_verified_set,
+			required_checkpoint,
+			checkpoint_continuation: parking_lot::Mutex::new(None),
+		}
+	}
+
+	/// Require warp sync to authenticate a specific configured checkpoint block before
+	/// advancing or completing against any remote proof.
+	pub fn with_required_checkpoint(mut self, block: (Block::Hash, NumberFor<Block>)) -> Self {
+		self.required_checkpoint = Some(block);
+		self
 	}
 
 	/// Retain the authenticated voters and set ID for importing each completed
@@ -540,8 +567,35 @@ where
 			.last()
 			.map(|p| p.header.clone())
 			.ok_or_else(|| "Empty proof".to_string())?;
+		if let Some((req_hash, req_number)) = self.required_checkpoint {
+			let contains_required = proof
+				.proofs
+				.iter()
+				.any(|p| p.header.hash() == req_hash && *p.header.number() == req_number);
+			let continues_verified = self
+				.checkpoint_continuation
+				.lock()
+				.as_ref()
+				.is_some_and(|(expected_set_id, expected_authorities)| {
+					*expected_set_id == set_id && expected_authorities == &authorities
+				}) &&
+				proof.proofs.first().is_some_and(|p| *p.header.number() > req_number);
+			if !contains_required && !continues_verified {
+				return Err(Box::new(Error::InvalidProof(
+					"Warp sync proof omitted required configured checkpoint".to_owned(),
+				)));
+			}
+		}
 		let (next_set_id, next_authorities) =
 			proof.verify(set_id, authorities, &self.hard_forks).map_err(Box::new)?;
+		if self.required_checkpoint.is_some() {
+			let mut continuation = self.checkpoint_continuation.lock();
+			if proof.is_finished {
+				*continuation = None;
+			} else {
+				*continuation = Some((next_set_id, next_authorities.clone()));
+			}
+		}
 		if proof.is_finished && self.retain_verified_set {
 			self.authority_set.set_warp_sync_authority_set(
 				last_header.hash(),
@@ -1171,5 +1225,179 @@ mod tests {
 			is_finished: true,
 		};
 		assert!(downgrade_proof.verify(0, legacy_auths, &hard_forks).is_err());
+	}
+
+	// PROTECTED_REGRESSION: warp sync must reject any proof chain that omits a configured
+	// PQ recovery checkpoint (both complete and partial pre-checkpoint responses) while
+	// accepting single-message and multi-message proofs that authenticate it; changes require
+	// explicit human approval.
+	#[test]
+	fn warp_sync_rejects_chain_omitting_required_pq_checkpoint() {
+		use sc_network_test::Header;
+		use sp_consensus_grandpa::{AuthorityId, AuthoritySignature, GRANDPA_ENGINE_ID};
+		use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature, GRANDPA_CONTEXT};
+
+		let alice = Ed25519Keyring::Alice;
+		let legacy_auths: AuthorityList = vec![(alice.public().into(), 1)];
+		let pq_seed1 = [0x61u8; 32];
+		let pq_pub1 = ConsensusSchemeId::MlDsa44.public_from_seed(&pq_seed1).unwrap();
+		let pq_id1 = AuthorityId::new(ConsensusSchemeId::MlDsa44, pq_pub1).unwrap();
+		let pq_auths1: AuthorityList = vec![(pq_id1.clone(), 1)];
+
+		let pq_seed2 = [0x62u8; 32];
+		let pq_pub2 = ConsensusSchemeId::MlDsa65.public_from_seed(&pq_seed2).unwrap();
+		let pq_id2 = AuthorityId::new(ConsensusSchemeId::MlDsa65, pq_pub2).unwrap();
+		let pq_auths2: AuthorityList = vec![(pq_id2.clone(), 1)];
+
+		let make_header = |number: u64, next: Option<AuthorityList>| {
+			let mut digest = sp_runtime::Digest::default();
+			if let Some(next_authorities) = next {
+				digest.push(sp_runtime::generic::DigestItem::Consensus(
+					GRANDPA_ENGINE_ID,
+					sp_consensus_grandpa::ConsensusLog::ScheduledChange(
+						sp_consensus_grandpa::ScheduledChange { delay: 0u64, next_authorities },
+					)
+					.encode(),
+				));
+			}
+			Header::new(number, Default::default(), Default::default(), Default::default(), digest)
+		};
+		let sign_legacy = |header: &Header, set_id: SetId| -> GrandpaJustification<Block> {
+			let precommit =
+				finality_grandpa::Precommit { target_hash: header.hash(), target_number: *header.number() };
+			let msg = finality_grandpa::Message::Precommit(precommit.clone());
+			let encoded = sp_consensus_grandpa::localized_payload(1, set_id, &msg);
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: header.hash(),
+					target_number: *header.number(),
+					precommits: vec![finality_grandpa::SignedPrecommit {
+						precommit,
+						signature: alice.sign(&encoded).into(),
+						id: alice.public().into(),
+					}],
+				},
+				votes_ancestries: vec![],
+			}
+			.into()
+		};
+		let sign_pq = |header: &Header,
+		               set_id: SetId,
+		               scheme: ConsensusSchemeId,
+		               seed: &[u8],
+		               id: &AuthorityId|
+		 -> GrandpaJustification<Block> {
+			let precommit =
+				finality_grandpa::Precommit { target_hash: header.hash(), target_number: *header.number() };
+			let msg = finality_grandpa::Message::Precommit(precommit.clone());
+			let encoded = sp_consensus_grandpa::localized_payload(1, set_id, &msg);
+			let sig = scheme.sign(seed, &encoded, GRANDPA_CONTEXT, None).unwrap();
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: header.hash(),
+					target_number: *header.number(),
+					precommits: vec![finality_grandpa::SignedPrecommit {
+						precommit,
+						signature: AuthoritySignature::Ml(
+							PqAuthoritySignature::new(scheme, sig).unwrap(),
+						),
+						id: id.clone(),
+					}],
+				},
+				votes_ancestries: vec![],
+			}
+			.into()
+		};
+
+		let cp_header = make_header(50, None);
+		let cp_just = sign_pq(&cp_header, 5, ConsensusSchemeId::MlDsa44, &pq_seed1, &pq_id1);
+		let cp_hard_fork = AuthoritySetHardFork {
+			set_id: 5,
+			block: (cp_header.hash(), cp_header.number),
+			authorities: pq_auths1.clone(),
+			last_finalized: None,
+		};
+
+		let builder = TestClientBuilder::new();
+		let backend = builder.backend();
+		let authority_set: SharedAuthoritySet<BlockHash, u64> =
+			AuthoritySet::genesis(legacy_auths.clone()).unwrap().into();
+		let provider = NetworkProvider::new(
+			backend,
+			authority_set,
+			HardForks::new_hard_forked_authorities(vec![cp_hard_fork]),
+		)
+		.with_verified_state_import();
+
+		// 1. A classical chain omitting the PQ checkpoint must be rejected even if complete.
+		let classical_tip = make_header(40, None);
+		let classical_complete = EncodedProof(
+			WarpSyncProof::<Block> {
+				proofs: vec![super::WarpSyncFragment {
+					header: classical_tip.clone(),
+					justification: sign_legacy(&classical_tip, 0),
+				}],
+				is_finished: true,
+			}
+			.encode_with_legacy(),
+		);
+		assert!(provider.verify(&classical_complete, 0, legacy_auths.clone()).is_err());
+
+		// 2. A pre-checkpoint classical partial proof must also be rejected so a malicious
+		//    peer cannot steer warp sync onto a forged classical fork.
+		let classical_change = make_header(20, Some(legacy_auths.clone()));
+		let classical_partial = EncodedProof(
+			WarpSyncProof::<Block> {
+				proofs: vec![super::WarpSyncFragment {
+					header: classical_change.clone(),
+					justification: sign_legacy(&classical_change, 0),
+				}],
+				is_finished: false,
+			}
+			.encode_with_legacy(),
+		);
+		assert!(provider.verify(&classical_partial, 0, legacy_auths.clone()).is_err());
+
+		// 3. Multi-message proof authenticating the PQ checkpoint in message 1 and finishing
+		//    with a PQ->PQ handoff in message 2 succeeds.
+		let h_rot = make_header(60, Some(pq_auths2.clone()));
+		let j_rot = sign_pq(&h_rot, 5, ConsensusSchemeId::MlDsa44, &pq_seed1, &pq_id1);
+		let msg1 = EncodedProof(
+			WarpSyncProof::<Block> {
+				proofs: vec![
+					super::WarpSyncFragment { header: cp_header, justification: cp_just },
+					super::WarpSyncFragment { header: h_rot, justification: j_rot },
+				],
+				is_finished: false,
+			}
+			.encode_with_legacy(),
+		);
+		let VerificationResult::Partial(mid_set, mid_auths, _) =
+			provider.verify(&msg1, 0, legacy_auths.clone()).expect("checkpoint partial succeeds")
+		else {
+			panic!("expected Partial result");
+		};
+		assert_eq!(mid_set, 6);
+		assert_eq!(mid_auths, pq_auths2);
+
+		let h_tip = make_header(70, None);
+		let j_tip = sign_pq(&h_tip, 6, ConsensusSchemeId::MlDsa65, &pq_seed2, &pq_id2);
+		let msg2 = EncodedProof(
+			WarpSyncProof::<Block> {
+				proofs: vec![super::WarpSyncFragment { header: h_tip.clone(), justification: j_tip }],
+				is_finished: true,
+			}
+			.encode_with_legacy(),
+		);
+		let VerificationResult::Complete(final_set, final_auths, final_header) =
+			provider.verify(&msg2, mid_set, mid_auths).expect("post-checkpoint completion succeeds")
+		else {
+			panic!("expected Complete result");
+		};
+		assert_eq!(final_set, 6);
+		assert_eq!(final_auths, pq_auths2);
+		assert_eq!(final_header.hash(), h_tip.hash());
 	}
 }

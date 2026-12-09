@@ -2152,6 +2152,11 @@ where
 	match update_res {
 		Ok(Some(command)) => {
 			authority_set.sync_pq_grandpa_activation_from(&authority_set_guard);
+			if let crate::authorities::PqGrandpaActivation::Legacy(Some(set_id)) =
+				authority_set_guard.effective_pq_activation()
+			{
+				crate::persist_pq_activation_set_id(&*client, set_id);
+			}
 			Err(CommandOrError::VoterCommand(command))
 		},
 		Ok(None) => Ok(()),

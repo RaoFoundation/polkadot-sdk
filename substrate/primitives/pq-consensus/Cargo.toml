@@ -26,6 +26,7 @@ sp-core.workspace = true
 sp-crypto-hashing.workspace = true
 sp-runtime.workspace = true
 sp-std.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 hex = { default-features = true, workspace = true }
@@ -51,6 +52,7 @@ std = [
 	"sp-crypto-hashing/std",
 	"sp-runtime/std",
 	"sp-std/std",
+	"zeroize/std",
 ]
 full_crypto = [
 	"sp-application-crypto/full_crypto",

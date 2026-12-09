@@ -48,6 +48,19 @@ impl PqGrandpaActivation {
 	pub(crate) fn is_available(self) -> bool {
 		!matches!(self, Self::Unavailable)
 	}
+
+	/// Preserve the earliest observed PQ activation set ID across PQ-to-PQ rotations so
+	/// in-flight messages from the preceding PQ set still decode with the tagged codec.
+	/// PQ activation is irreversible under normal operation; only a full state import reset
+	/// may replace an active PQ boundary.
+	pub(crate) fn merge_monotonic(current: Self, next: Self) -> Self {
+		match (current, next) {
+			(Self::Legacy(Some(existing)), Self::Legacy(Some(candidate))) =>
+				Self::Legacy(Some(existing.min(candidate))),
+			(Self::Legacy(Some(existing)), _) => Self::Legacy(Some(existing)),
+			(_, other) => other,
+		}
+	}
 }
 
 /// Any PQ member requires the tagged wire codec for the entire voter set.
@@ -183,6 +196,11 @@ impl<H, N> SharedAuthoritySet<H, N> {
 	}
 
 	pub(crate) fn set_pq_grandpa_from_set_id(&self, activation: PqGrandpaActivation) {
+		let mut guard = self.pq_grandpa_from_set_id.shared_data();
+		*guard = PqGrandpaActivation::merge_monotonic(*guard, activation);
+	}
+
+	pub(crate) fn reset_pq_grandpa_from_set_id(&self, activation: PqGrandpaActivation) {
 		*self.pq_grandpa_from_set_id.shared_data() = activation;
 	}
 
@@ -216,7 +234,11 @@ impl<H, N> SharedAuthoritySet<H, N> {
 			 constructor and all mutating operations on `AuthoritySet` ensure this; \
 			 qed.",
 		);
-		let activation = inner.effective_pq_activation();
+		let activation = {
+			let mut guard = self.pq_grandpa_from_set_id.shared_data();
+			*guard = PqGrandpaActivation::merge_monotonic(*guard, inner.effective_pq_activation());
+			*guard
+		};
 		(inner.set_id, voters, activation)
 	}
 }
